@@ -773,6 +773,22 @@ def test_modern_russian_not_flagged_as_historical(tmp_path):
     assert entry["text_quality"]["prereform_letter_count"] == 0
 
 
+def test_stray_ocr_izhitsa_or_standalone_hard_sign_does_not_flag_soviet_print(tmp_path):
+    """Old OCR layers on Soviet print often invent stray ѵ/ѳ, and grammar textbooks
+    quote standalone (Ъ); neither triggers historical_orthography without ѣ or word-final ъ."""
+    source = tmp_path / "soviet.txt"
+    source.write_text(
+        "Правление ГѴбіоргона на ѵл. Ленина и Коѳфшциѳнт производства в колхозах "
+        "описаны в главе: Мягкий знак (Ъ) и разделительный твердый знак (Ъ).",
+        encoding="utf-8",
+    )
+    out_dir = _run([source], _TEXT_CONFIG, tmp_path)
+    entry = _quality_entries(out_dir)[0]
+    assert entry["text_quality"]["prereform_letter_count"] == 4
+    assert entry["text_quality"]["terminal_hard_sign_count"] == 0
+    assert "historical_orthography" not in entry["warnings"]
+
+
 def test_english_text_reports_zero_orthography_metrics(tmp_path):
     """Latin-script pages carry the metrics as zeros and never warn."""
     source = tmp_path / "english.txt"

@@ -99,7 +99,7 @@ def _build_quality_entry(
     text_quality.update(_content_coverage_metrics(text, tokens))
     repetition_metrics, repetition_warnings = _repetition_evidence(text)
     text_quality.update(repetition_metrics)
-    shape_warnings = _text_quality_warnings(text_quality) + _misread_warnings(text)
+    shape_warnings = _text_quality_warnings(text_quality, text) + _misread_warnings(text)
     if result.format in ALIGNABLE_FORMATS:
         # The symbol/shape heuristics are calibrated on prose. Structured
         # payloads are full of pipes, braces, and short numeric tokens by
@@ -228,10 +228,11 @@ def _output_integrity(
 # Letters abolished by the 1918 Russian orthographic reform. \u0456 is deliberately
 # absent: it is standard modern Ukrainian and Belarusian.
 _PREREFORM_LETTERS = frozenset("\u0463\u0462\u0473\u0472\u0475\u0474")
+_YAT_LETTERS = frozenset("\u0463\u0462")
 # Word-final hard sign \u2014 mandatory before 1918, absent from modern Russian.
-# OCR models trained on modern text destroy the abolished letters but keep \u044a,
-# so this is the pre-reform signal that survives extraction.
-_TERMINAL_HARD_SIGN = re.compile(r"[\u044a\u042a](?![^\W\d_])")
+# Requires a preceding Cyrillic letter so a standalone "(Ъ)" in a modern grammar
+# textbook is not mistaken for pre-1918 word-final spelling.
+_TERMINAL_HARD_SIGN = re.compile(r"(?<=[\u0400-\u04ff])[\u044a\u042a](?![^\W\d_])")
 
 
 def _alphabetic_tokens(text: str) -> list[str]:
@@ -448,7 +449,7 @@ def _text_quality_metrics(
     }
 
 
-def _text_quality_warnings(metrics: dict[str, Any]) -> list[str]:
+def _text_quality_warnings(metrics: dict[str, Any], text: str = "") -> list[str]:
     warnings: list[str] = []
     if metrics["replacement_character_count"] > 0:
         warnings.append("replacement_characters")
@@ -478,7 +479,12 @@ def _text_quality_warnings(metrics: dict[str, Any]) -> list[str]:
         # treating ordinary long words or unsegmented non-Latin scripts as
         # evidence of corruption.
         warnings.append("joined_text")
-    if metrics["prereform_letter_count"] >= 2 or (
+    yat_count = (
+        sum(1 for char in text if char in _YAT_LETTERS)
+        if text
+        else metrics["prereform_letter_count"]
+    )
+    if yat_count >= 2 or (
         metrics["alpha_token_count"] >= 20
         and metrics["terminal_hard_sign_count"] >= 2
         and metrics["terminal_hard_sign_count"] >= metrics["alpha_token_count"] / 100
@@ -486,6 +492,8 @@ def _text_quality_warnings(metrics: dict[str, Any]) -> list[str]:
         # Pre-1918 Russian orthography: the configured OCR model is probably
         # mismatched with the page. Measured on an 1850 gubernia review:
         # 21 terminal hard signs per 100 tokens vs 0.00 in modern text.
+        # Only ѣ and word-final ъ trigger this alone; old OCR layers on Soviet
+        # print often write stray ѳ or ѵ for е or у.
         warnings.append("historical_orthography")
     # The three rules below were measured on 5,702 sampled pages from 1,500
     # PDFs and on 24 transcribed pages; see the warning table in

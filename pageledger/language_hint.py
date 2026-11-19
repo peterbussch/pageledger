@@ -109,6 +109,12 @@ def _advice(job_dir: Path, retry: str | None, from_config: bool = True) -> list[
         "historical_orthography" in item.get("warnings", [])
         for page in pages
         for item in page["attempts"]
+        if item["stage"] != "local_text"
+        or "ocr_text_layer" not in item.get("warnings", [])
+        or not any(
+            other["stage"] == "local_ocr" and other["outcome"] == "completed"
+            for other in page["attempts"]
+        )
     )
     read = [
         page
