@@ -602,7 +602,18 @@ def empty_reading(attempt: dict) -> bool:
 
 
 def _has_text(page: dict) -> bool:
-    return bool(((page.get("selected_output") or {}).get("text") or "").split())
+    text = (page.get("selected_output") or {}).get("text")
+    if text is None and page.get("selected_attempt"):
+        selected = next(
+            (
+                a
+                for a in page.get("attempts", [])
+                if a.get("attempt_id") == page["selected_attempt"]
+            ),
+            None,
+        )
+        text = (selected or {}).get("text")
+    return bool((text or "").split())
 
 
 def _scan(page: dict) -> bool:

@@ -20,11 +20,12 @@ from .document_report import (
     needs_person,
     reader_name,
     relative_path,
+    shown_holds,
     verify_document_report,
 )
 from .image_source import page_target
 from .processing import verify_job
-from .wording import CORRECTION, HOLDS, REVIEWED, warning, warning_code
+from .wording import CORRECTION, REVIEWED, warning, warning_code
 
 FORMATS = ("txt", "md", "jsonl", "tei")
 # Where a page stands, in the JSONL `state` and the TEI `@ana` categories.
@@ -378,9 +379,10 @@ def _tei(report: dict, pages: list[dict], source: str) -> str:
         if "correction" in page:
             div.set("change", f"#correction-{number}")
         if page["state"] == "needs_person":
-            for reason in page["review_reasons"] or [page["disposition"]]:
+            shown = _shown(report, page)
+            for reason in shown_holds(shown) or [page["disposition"]]:
                 note = ET.SubElement(div, "note", type="hold", n=reason)
-                note.text = f"{HOLDS.get(reason) or REVIEWED.get(reason) or reason}."
+                note.text = f"{hold_in_words(shown, reason)}."
         for code in page["warnings"]:
             ET.SubElement(div, "note", type="warning", n=code).text = warning(code)
         if page["text"] is None:
