@@ -8,6 +8,7 @@ import importlib.metadata
 import importlib.util
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -930,8 +931,73 @@ def _read_once(cache: dict, source: Path, read: Callable[[Path], Any]) -> Any:
     return value
 
 
+_FONT_PROBE_PDF = (
+    b"%PDF-1.4\n"
+    b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+    b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+    b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] "
+    b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+    b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+    b"5 0 obj << /Length 31 >> stream\nBT /F1 12 Tf 10 20 Td (A) Tj ET\nendstream endobj\n"
+    b"trailer << /Root 1 0 R >>\n"
+)
+
+
+@lru_cache(maxsize=8)
+def _pdftoppm_problem(path: str) -> str | None:
+    """Why a real pdftoppm binary on disk cannot safely render PDFs, or None when healthy.
+
+    A conda/micromamba pdftoppm linked against an older libfontconfig prints a
+    Fontconfig cache version warning and draws unembedded PDF text as boxes (C16).
+    Mocked paths that do not exist as files on disk are left alone for unit tests.
+    """
+    if not Path(path).is_file():
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="pageledger-poppler-probe-") as tmp:
+            pdf = Path(tmp) / "probe.pdf"
+            prefix = Path(tmp) / "page"
+            pdf.write_bytes(_FONT_PROBE_PDF)
+            proc = subprocess.run(
+                [path, "-f", "1", "-l", "1", "-r", "36", "-png", str(pdf), str(prefix)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            rendered = any(Path(tmp).glob("page-*.png"))
+    except (OSError, subprocess.TimeoutExpired):
+        return "could not run"
+    if proc.returncode != 0 or not rendered:
+        return "could not render a test PDF page"
+    stderr = proc.stderr or ""
+    if "Fontconfig warning" in stderr or "Fontconfig error" in stderr:
+        return (
+            "its Fontconfig library cannot read the system font cache, so PDFs that rely "
+            "on system fonts may render as boxes"
+        )
+    return None
+
+
+def _find_pdftoppm(which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """The first working pdftoppm on PATH, falling back past a broken wrapper when another works."""
+    first = which("pdftoppm")
+    if first is None or _pdftoppm_problem(first) is None:
+        return first
+    seen = {first}
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = str(Path(directory) / "pdftoppm")
+        if candidate in seen or not os.access(candidate, os.X_OK) or not Path(candidate).is_file():
+            continue
+        seen.add(candidate)
+        if _pdftoppm_problem(candidate) is None:
+            return candidate
+    return first
+
+
 def _require_binary(name: str) -> str:
-    path = shutil.which(name)
+    path = _find_pdftoppm(shutil.which) if name == "pdftoppm" else shutil.which(name)
     if path is None:
         package = _BINARY_PACKAGES.get(name, name)
         raise PageLedgerDiagnostic(
@@ -993,7 +1059,7 @@ def _pypdf_model_string() -> str:
 @lru_cache(maxsize=1)
 def _pdftoppm_model_string() -> str:
     """Return the Poppler renderer identity without making extraction depend on it."""
-    path = shutil.which("pdftoppm")
+    path = _find_pdftoppm(shutil.which)
     if path is None:
         return "pdftoppm"
     try:

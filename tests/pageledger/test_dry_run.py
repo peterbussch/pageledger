@@ -2119,6 +2119,36 @@ def test_doctor_ocr_languages_unavailable_without_tesseract(monkeypatch):
     assert report["ocr_languages"]["languages"] == []
 
 
+def test_doctor_and_adapters_skip_broken_first_pdftoppm_on_path(monkeypatch, tmp_path):
+    import pageledger.adapters as adapters_module
+
+    bad_dir = tmp_path / "bad"
+    good_dir = tmp_path / "good"
+    bad_dir.mkdir()
+    good_dir.mkdir()
+    bad = bad_dir / "pdftoppm"
+    good = good_dir / "pdftoppm"
+    bad.write_text(
+        "#!/bin/sh\necho 'Fontconfig warning: bad cache' >&2\nexit 0\n", encoding="utf-8"
+    )
+    good.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bad.chmod(0o755)
+    good.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bad_dir}{os.pathsep}{good_dir}")
+    monkeypatch.setattr(
+        adapters_module,
+        "_pdftoppm_problem",
+        lambda path: "Fontconfig cache mismatch" if path == str(bad) else None,
+    )
+    assert adapters_module._require_binary("pdftoppm") == str(good)
+    report = pageledger.doctor.build_doctor_report()
+    info = report["external_commands"]["pdftoppm"]
+    assert info["path"] == str(good)
+    assert str(bad) in info["explanation"]
+    assert "Fontconfig cache mismatch" in info["explanation"]
+
+
 def test_a_huge_pages_range_is_refused_before_it_is_built(tmp_path):
     source, config, out_dir = _budget_run(tmp_path, "    max_pages: 10")
     with pytest.raises(ValueError, match="past the end"):

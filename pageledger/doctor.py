@@ -146,13 +146,26 @@ def _command_report(name: str) -> dict[str, Any]:
     version_args, install_hint = EXTERNAL_COMMANDS[name]
     path = shutil.which(name)
     available = path is not None
+    explanation = "Command is available on PATH." if available else f"{name} was not found on PATH."
+    if name == "pdftoppm" and path is not None:
+        from .adapters import _find_pdftoppm, _pdftoppm_problem
+
+        problem = _pdftoppm_problem(path)
+        if problem is not None:
+            healthy = _find_pdftoppm(shutil.which)
+            if healthy is not None and healthy != path:
+                explanation = (
+                    f"First pdftoppm on PATH ({path}) has a problem ({problem}); "
+                    f"PageLedger will use {healthy} instead."
+                )
+                path = healthy
+            else:
+                explanation = f"{path}: {problem}."
     return {
         "available": available,
         "path": path,
         "version": _command_version(path, version_args) if path else None,
-        "explanation": "Command is available on PATH."
-        if available
-        else f"{name} was not found on PATH.",
+        "explanation": explanation,
         "install_hint": install_hint,
     }
 

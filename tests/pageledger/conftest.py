@@ -34,19 +34,32 @@ def _no_dns(monkeypatch):
     monkeypatch.setattr(iiif, "_addresses", lambda host: ["93.184.215.14"])
 
 
+# Taken before any test patches one of them.
+_SUBPROCESS_CACHES = (
+    adapters_module._tesseract_model_string,
+    adapters_module._tesseract_installed_langs,
+    adapters_module._pypdf_model_string,
+    adapters_module._pdftoppm_model_string,
+    adapters_module._pdftoppm_problem,
+)
+
+
 @pytest.fixture(autouse=True)
 def _clear_adapter_identity_caches():
     """Keep adapter runtime identity caches from leaking between tests.
 
-    Both are keyed on binary paths that mocked tests fake identically, so a
+    They are keyed on binary paths that mocked tests fake identically, so a
     warm cache would let one test's fake answers satisfy another's.
     """
-    adapters_module._tesseract_model_string.cache_clear()
-    adapters_module._tesseract_installed_langs.cache_clear()
-    adapters_module._pypdf_model_string.cache_clear()
-    adapters_module._pdftoppm_model_string.cache_clear()
+    for cached in _SUBPROCESS_CACHES:
+        cached.cache_clear()
     yield
-    adapters_module._tesseract_model_string.cache_clear()
-    adapters_module._tesseract_installed_langs.cache_clear()
-    adapters_module._pypdf_model_string.cache_clear()
-    adapters_module._pdftoppm_model_string.cache_clear()
+    for cached in _SUBPROCESS_CACHES:
+        cached.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_pdftoppm_probe(monkeypatch):
+    """Tests put fake pdftoppm scripts on PATH. The health probe would run them, and pass
+    over a fake that draws no page to the real Poppler; tests of the probe call it directly."""
+    monkeypatch.setattr(adapters_module, "_pdftoppm_problem", lambda path: None)

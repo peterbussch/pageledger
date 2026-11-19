@@ -2230,6 +2230,8 @@ _COMMON_LANGUAGES = ("eng", "rus", "ukr", "bel", "pol", "deu", "fra", "ita", "sp
 
 def _doctor_summary(report: dict, *, details: bool = True) -> list[str]:
     """What `process` can do on this machine, in the few lines a person acts on."""
+    from . import adapters
+
     packages, commands = report["optional_packages"], report["external_commands"]
     tesseract, pdftoppm = commands["tesseract"], commands["pdftoppm"]
     lines = ["What process can do on this machine:"]
@@ -2260,6 +2262,13 @@ def _doctor_summary(report: dict, *, details: bool = True) -> list[str]:
         lines.append(
             "  No OCR: Tesseract is not installed, so pages without their own text cannot be "
             f"read. {tesseract['install_hint']}"
+        )
+    path = pdftoppm.get("path")
+    problem = adapters._pdftoppm_problem(path) if pdftoppm["available"] and path else None
+    if problem:
+        lines.append(
+            f"  Scanned PDFs may not render right. pdftoppm at {path}: {problem}. "
+            + pdftoppm["install_hint"]
         )
     others = {
         "RapidOCR": packages["rapidocr"]["available"] and packages["onnxruntime"]["available"],
@@ -2302,6 +2311,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"Command {name}: {status}{version}")
             if not info["available"]:
                 print(f"  {info['explanation']} {info['install_hint']}")
+            elif info["explanation"] != "Command is available on PATH.":
+                print(f"  {info['explanation']}")
         ocr_langs = report["ocr_languages"]
         if ocr_langs["available"]:
             print(

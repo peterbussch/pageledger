@@ -582,6 +582,19 @@ def test_doctor_says_what_is_missing_for_ocr() -> None:
     assert not any("--lang" in line for line in lines)
 
 
+def test_doctor_says_when_the_only_pdftoppm_draws_badly(monkeypatch) -> None:
+    import pageledger.adapters as adapters_module
+
+    report = _doctor_report()
+    report["external_commands"]["pdftoppm"]["path"] = "/env/bin/pdftoppm"
+    assert not any("pdftoppm at" in line for line in cli._doctor_summary(report))
+    monkeypatch.setattr(adapters_module, "_pdftoppm_problem", lambda path: "it draws boxes")
+    assert (
+        "  Scanned PDFs may not render right. pdftoppm at /env/bin/pdftoppm: it draws boxes. "
+        "Install poppler."
+    ) in cli._doctor_summary(report)
+
+
 def test_doctor_text_opens_with_the_summary_and_json_is_unchanged(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

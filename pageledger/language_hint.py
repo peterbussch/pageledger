@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .adapters import _COMMUNITY_MODELS
+from .adapters import _COMMUNITY_MODELS, _find_pdftoppm
 from .checkpoint import read_record
 from .image_source import KIND
 
@@ -208,10 +208,10 @@ def _detected(job: dict, numbers: list[int], tesseract: str) -> str | None:
         for number in numbers:
             if source.get("kind") == KIND:
                 image = path / source["images"][number - 1]["name"] if path.is_dir() else path
-            elif path.suffix.lower() == ".pdf" and shutil.which("pdftoppm"):
+            elif path.suffix.lower() == ".pdf" and (pdftoppm := _find_pdftoppm(shutil.which)):
                 stem = Path(scratch) / f"page{number}"
                 subprocess.run(
-                    ["pdftoppm", "-r", "150", "-gray", "-f", str(number), "-l", str(number)]
+                    [pdftoppm, "-r", "150", "-gray", "-f", str(number), "-l", str(number)]
                     + ["-singlefile", str(path), str(stem)],
                     capture_output=True,
                     timeout=30,

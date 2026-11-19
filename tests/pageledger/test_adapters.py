@@ -27,6 +27,8 @@ from pageledger.adapters import (
 
 # Child processes import this checkout's package, never another one's.
 CHECKOUT = str(Path(__file__).resolve().parents[2])
+# conftest stubs the probe for every test; this is the real one.
+PDFTOPPM_PROBE = adapters_module._pdftoppm_problem
 
 # =========================================================================
 # Adapter conformance helper — built-in adapters
@@ -1191,6 +1193,24 @@ def _fake_binaries_with_langs(monkeypatch, langs: list[str]):
     monkeypatch.setattr(adapters_module.shutil, "which", lambda name: f"/fake/bin/{name}")
     monkeypatch.setattr(adapters_module.subprocess, "run", fake_run)
     return calls
+
+
+def test_the_pdftoppm_probe_names_a_fontconfig_that_cannot_read_the_font_cache(
+    tmp_path: Path,
+) -> None:
+    def script(name: str, body: str) -> str:
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    draw = ': > "$9-1.png"\n'  # $9 is the output prefix the probe passes
+    warning = "echo 'Fontconfig warning: We will not regenerate the cache' >&2\n"
+    assert PDFTOPPM_PROBE(script("healthy", draw)) is None
+    assert "may render as boxes" in (PDFTOPPM_PROBE(script("stale-cache", warning + draw)) or "")
+    assert PDFTOPPM_PROBE(script("draws-nothing", "exit 0\n")) == "could not render a test PDF page"
+    # A path that is not a file is a test's mock, never probed.
+    assert PDFTOPPM_PROBE(str(tmp_path / "missing")) is None
 
 
 def test_pdf_ocr_rejects_missing_language_pack(tmp_path: Path, monkeypatch) -> None:

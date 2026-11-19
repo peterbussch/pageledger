@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ._version import __version__
-from .adapters import _run_ocr_command
+from .adapters import _find_pdftoppm, _run_ocr_command
 from .adjudication import settle
 from .checkpoint import atomic_bytes, file_digest, writer_lock
 from .corrections import describe
@@ -82,7 +82,7 @@ def render_page_image(source: Path, page_number: int, target: Path) -> bool:
     """Write a JPEG of one source page to `target`; False when the source has no page images."""
     if source.suffix.lower() != ".pdf":
         return False
-    pdftoppm = shutil.which("pdftoppm")
+    pdftoppm = _find_pdftoppm(shutil.which)
     if pdftoppm is None:
         raise ValueError(_NO_POPPLER)
     with tempfile.TemporaryDirectory(prefix="pageledger-review-") as directory:
@@ -108,7 +108,7 @@ def render_own_image(source: Path, image: dict, target: Path) -> bool:
     The image is read by its recorded name and hash, not by its place in the
     folder; False when Poppler is absent, so the view links to the image instead.
     """
-    if shutil.which("pdftoppm") is None:
+    if _find_pdftoppm(shutil.which) is None:
         return False
     path = source / image["name"] if source.is_dir() else source
     page = _read_page(path)
@@ -139,7 +139,11 @@ def write_review_html(job_dir: Path, out: Path, *, images: str = "all") -> dict:
             if snapshot_growth(job["source"]) is None:
                 raise
             source = Path(job["source"]["path"]).expanduser()
-        if images != "none" and source.suffix.lower() == ".pdf" and not shutil.which("pdftoppm"):
+        if (
+            images != "none"
+            and source.suffix.lower() == ".pdf"
+            and not _find_pdftoppm(shutil.which)
+        ):
             raise ValueError(_NO_POPPLER)
         out.mkdir(parents=True)
         try:
