@@ -1136,7 +1136,12 @@ _PDF_READ_ERRORS = (
     RecursionError,
 )
 
-_PYPDF_REPAIR_NOTICES = ("Ignoring wrong pointing object", "Xref table not zero-indexed")
+_PYPDF_REPAIR_NOTICES = (
+    "Ignoring wrong pointing object",
+    "Xref table not zero-indexed",
+    "Multiple definitions in dictionary",
+    "Negative startxref pointer",
+)
 
 
 @contextmanager
@@ -1172,11 +1177,13 @@ def capture_pypdf_repairs() -> Iterator[None]:
         logger.removeHandler(handler)
         logger.propagate = propagate
         if repaired:
-            print(f"pypdf repaired {repaired} objects while reading PDF files.", file=sys.stderr)
+            objects = "object" if repaired == 1 else "objects"
+            print(f"pypdf repaired {repaired} {objects} while reading PDF files.", file=sys.stderr)
         if fonts:
+            noun = "font" if fonts == 1 else "fonts"
             print(
-                f"pypdf could not fully decode {fonts} fonts without the fontTools package; "
-                "their text may read differently.",
+                f"pypdf could not fully decode {fonts} {noun} without the fontTools package; "
+                "their text may read differently. Install it with: pip install fonttools",
                 file=sys.stderr,
             )
 

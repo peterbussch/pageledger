@@ -1541,14 +1541,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
-    result = classify(
-        inputs=args.inputs,
-        config_path=args.config,
-        out_path=args.out,
-        from_run=args.from_run,
-        probe_adapter=args.adapter,
-        adapter_path=args.adapter_path,
-    )
+    with capture_pypdf_repairs():
+        result = classify(
+            inputs=args.inputs,
+            config_path=args.config,
+            out_path=args.out,
+            from_run=args.from_run,
+            probe_adapter=args.adapter,
+            adapter_path=args.adapter_path,
+        )
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     else:
@@ -2170,14 +2171,15 @@ def _cmd_rerun(args: argparse.Namespace) -> int:
     _refuse_other_kind(args.parent_dir, "rerun")
     cost_existed = (args.out / "cost.json").exists()
     try:
-        result = rerun(
-            parent_dir=args.parent_dir,
-            config_path=args.config,
-            out_dir=args.out,
-            dry_run=args.dry_run,
-            log_level=args.log_level,
-            adapter_path=args.adapter_path,
-        )
+        with capture_pypdf_repairs():
+            result = rerun(
+                parent_dir=args.parent_dir,
+                config_path=args.config,
+                out_dir=args.out,
+                dry_run=args.dry_run,
+                log_level=args.log_level,
+                adapter_path=args.adapter_path,
+            )
     except (RuntimeError, ValueError, OSError):
         if not args.json_output and not cost_existed:
             _print_persisted_budget_alerts(args.out)

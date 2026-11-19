@@ -1290,6 +1290,7 @@ def test_pdf_reader_summarizes_structural_repair_logs_and_keeps_other_warnings(
     assert "Ignoring wrong pointing object" not in stderr
     assert "A different pypdf warning" in stderr
     assert "could not fully decode 2 fonts without the fontTools package" in stderr
+    assert "pip install fonttools" in stderr
     assert "/Font" not in stderr
 
 
