@@ -1203,6 +1203,8 @@ def _other_kind(command: str, folder: Path) -> str | None:
 
 
 def _refuse_other_kind(folder: Path, command: str) -> None:
+    if command in _JOB_COMMANDS and not folder.exists():
+        raise ValueError(f"{folder} does not exist")
     message = _other_kind(command, folder)
     if message:
         raise ValueError(message)

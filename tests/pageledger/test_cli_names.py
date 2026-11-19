@@ -158,6 +158,21 @@ def test_a_folder_that_is_neither_is_refused_naming_what_was_looked_for(
     assert result["status"] == "error" and message in result["error"]
 
 
+@pytest.mark.parametrize(
+    "command",
+    [["review"], ["review", "--sheet", "{out}.csv"], ["export", "--out", "{out}.md"]],
+)
+def test_a_job_command_on_a_missing_folder_says_only_that_it_does_not_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    target, out = tmp_path / "jobs" / "D21", tmp_path / "out"
+    name, *flags = command
+    code, printed, err = _cli(capsys, name, str(target), *(f.format(out=out) for f in flags))
+    assert code == 1 and printed == ""
+    assert err.strip().splitlines() == [f"pageledger: error: {target} does not exist"]
+    assert not target.exists() and not list(tmp_path.glob("out*"))
+
+
 def test_inspect_csv_is_for_runs(job: Path, capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _cli(capsys, "inspect", str(job), "--csv")
     assert code == 1 and out == ""

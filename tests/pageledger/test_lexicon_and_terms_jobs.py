@@ -159,6 +159,7 @@ def test_the_filter_counts_what_it_leaves_out(setup, monkeypatch, tmp_path):  # 
 def test_term_and_decisions_do_not_go_together(setup, tmp_path, capsys):  # noqa: F811
     from pageledger.cli import main
 
+    setup[2].mkdir()
     assert main(["adjudicate", str(setup[2]), "--decisions", str(tmp_path), "--term", "x"]) != 0
     assert "--term goes with --packets" in capsys.readouterr().err
 
