@@ -1695,13 +1695,21 @@ def test_unreadable_probe_keeps_requested_dpi(monkeypatch) -> None:
     )
 
 
-def _image_pdf(path: Path, *, width: int = 440, height: int = 700, pages: int = 1) -> Path:
+def _image_pdf(
+    path: Path,
+    *,
+    width: int = 440,
+    height: int = 700,
+    pages: int = 1,
+    page_width_pts: float = 18 * 72 / 25.4,
+    page_height_pts: float = 29 * 72 / 25.4,
+) -> Path:
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
     writer = PdfWriter()
     for _ in range(pages):
-        page = writer.add_blank_page(width=18 * 72 / 25.4, height=29 * 72 / 25.4)
+        page = writer.add_blank_page(width=page_width_pts, height=page_height_pts)
         image = DecodedStreamObject()
         image.set_data(b"\x00" * width * height)
         image.update(
@@ -1739,6 +1747,26 @@ def test_pdf_ocr_raises_render_dpi_to_embedded_image_resolution(
     dpi = render[render.index("-r") + 1]
     assert int(dpi) == 621
     assert "dpi=621 (requested 300, native image)" in result.model
+
+
+def test_normal_page_with_360_dpi_scan_keeps_requested_300_dpi(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("pypdf")
+    calls = _fake_binaries_with_langs(monkeypatch, ["eng"])
+    monkeypatch.setattr(adapters_module, "_probe_size_at_10dpi", lambda *args: (51, 84))
+    pdf = _image_pdf(
+        tmp_path / "book-360dpi.pdf",
+        width=1844,
+        height=3020,
+        page_width_pts=5.12 * 72,
+        page_height_pts=8.39 * 72,
+    )
+    result = PdfOcrAdapter(dpi=300).extract(
+        pdf, page_id="doc_0001_page_0001", page_number=1, action="transcribe_text"
+    )
+    render = [call for call in calls if Path(call[0]).name == "pdftoppm" and "-png" in call][-1]
+    assert render[render.index("-r") + 1] == "300"
+    assert result.model and "; dpi=300;" in result.model
+    assert "native image" not in result.model
 
 
 def test_a_sharp_logo_does_not_raise_the_render_dpi(tmp_path: Path, monkeypatch) -> None:

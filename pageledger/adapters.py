@@ -319,6 +319,11 @@ _OCR_TIMEOUT_SECONDS = 300
 _PROBE_DPI = 10
 # Scans rarely exceed this resolution; a higher estimate means odd page metadata.
 _MAX_NATIVE_DPI = 1200
+# A declared page whose long side is at least this many inches already renders at
+# 1,200+ pixels at 300 DPI; raising it to a 360–600 DPI scan's native resolution
+# makes Tesseract drop table rows or whole pages (D26 p283, p440). Only pages
+# declared far smaller than paper (such as 18 x 29 mm scans) are raised.
+_UNDERSIZED_PAGE_INCHES = 4.0
 _MIN_RENDER_DPI = 72
 _DEFAULT_MAX_RENDER_PIXELS = 60_000_000
 
@@ -752,6 +757,8 @@ def _native_image_dpi(source: Path, page_number: int, requested_dpi: int, cache:
 
     image = carrier_page(source, page_number)
     if image is not None:
+        if max(image.points) / 72 >= _UNDERSIZED_PAGE_INCHES:
+            return requested_dpi
         return max(requested_dpi, min(round(max(image.ppi)), _MAX_NATIVE_DPI))
     if importlib.util.find_spec("pypdf") is None:
         return requested_dpi
@@ -816,7 +823,7 @@ def _pdf_scans(path: str, identity: tuple[int, ...]) -> tuple[tuple[int, int, fl
 
 
 def _page_scan(page: Any) -> tuple[int, int, float] | None:
-    width, height = float(page.cropbox.width), float(page.cropbox.height)
+    width, height = abs(float(page.cropbox.width)), abs(float(page.cropbox.height))
     resources = page["/Resources"] if "/Resources" in page else {}
     xobjects = resources["/XObject"] if "/XObject" in resources else {}
     sizes = [
@@ -870,10 +877,12 @@ def _page_image_ppis(source: Path) -> tuple[float, ...]:
 
 
 def _largest_image_ppi(page: Any) -> float:
-    """Only an image with the page's proportions can be its scan; a logo or figure,
-    however sharp, must not raise the render DPI of a born-digital page."""
-    width = float(page.mediabox.width) / 72
-    height = float(page.mediabox.height) / 72
+    """Only an image with the page's proportions can be its scan, and only a page
+    declared far smaller than paper is raised above the requested DPI."""
+    width = abs(float(page.mediabox.width)) / 72
+    height = abs(float(page.mediabox.height)) / 72
+    if max(width, height) >= _UNDERSIZED_PAGE_INCHES:
+        return 0.0
     resources = page["/Resources"] if "/Resources" in page else {}
     xobjects = resources["/XObject"] if "/XObject" in resources else {}
     ppi = 0.0
