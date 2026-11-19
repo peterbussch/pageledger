@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -471,6 +472,24 @@ def test_the_report_process_inspect_and_the_view_count_alike(setup, tmp_path, ca
     write_review_html(out, tmp_path / "view", images="none")
     view = (tmp_path / "view" / "index.html").read_text(encoding="utf-8")
     assert "; 1 need a person;" in view
+
+
+def test_inspect_on_a_terminal_prints_where_the_job_stands_and_names_the_report(
+    setup,  # noqa: F811
+    capsys,
+    monkeypatch,
+):
+    source, config, out, shared = setup
+    shared.update(defective={2})
+    assert main(["process", str(source), "--config", str(config), "--out", str(out)]) == 0
+    summary = capsys.readouterr().out.splitlines()
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert main(["inspect", str(out)]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == "Finished: 3 pages read; 1 needs a person."
+    assert printed[:-1] == [line for line in summary if line in printed[:-1]]
+    assert printed[-1] == f"The full report: {out / 'report.md'}"
+    assert len(printed) < len(_report(setup).splitlines())
 
 
 # ---------------------------------------------------------------------------

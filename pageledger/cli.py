@@ -1659,7 +1659,13 @@ def _cmd_job(args: argparse.Namespace) -> int:
         result = verify_job(args.job_dir)
     else:
         if not args.json_output:
-            print((args.job_dir / "report.md").read_text(encoding="utf-8"), end="")
+            report = args.job_dir / "report.md"
+            if sys.stdout.isatty():
+                # The report runs to hundreds of lines; a terminal shows where the job stands.
+                _print_job_summary(args.job_dir)
+                print(f"The full report: {shlex.quote(str(report))}")
+            else:
+                print(report.read_text(encoding="utf-8"), end="")
             return 0
         result = json.loads((args.job_dir / "document.json").read_text(encoding="utf-8"))
     if args.json_output:
