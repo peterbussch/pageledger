@@ -15,6 +15,12 @@ _SOURCES = (
     "A source is a PDF, a UTF-8 text file (pages separated by form feeds), "
     "one JPEG or PNG page image, or a folder of them."
 )
+_OFFICE_SUFFIXES = {
+    ".doc": "Word document",
+    ".docx": "Word document",
+    ".odt": "OpenDocument text file",
+    ".rtf": "Rich Text file",
+}
 
 
 def source_kind(source: Path) -> str:
@@ -31,8 +37,15 @@ def source_kind(source: Path) -> str:
         raise ValueError(f"{source} is a folder with no page images in it. {_SOURCES}")
     if source.stat().st_size == 0:
         raise ValueError(f"{source} is empty (0 bytes), so there is nothing to read.")
-    if source.suffix.lower() == ".pdf":
+    suffix = source.suffix.lower()
+    if suffix == ".pdf":
         return PDF
+    if suffix in _OFFICE_SUFFIXES:
+        raise ValueError(
+            f"{source} is a {_OFFICE_SUFFIXES[suffix]}, not a PDF, a page image or UTF-8 text, "
+            "so PageLedger cannot process it. Export or save it as a PDF or UTF-8 plain text "
+            f"first. {_SOURCES}"
+        )
     decoder = codecs.getincrementaldecoder("utf-8")()
     try:
         with source.open("rb") as stream:
@@ -42,7 +55,8 @@ def source_kind(source: Path) -> str:
     except UnicodeDecodeError:
         raise ValueError(
             f"{source} is not a PDF, a page image or UTF-8 text, so PageLedger cannot "
-            f"process it. {_SOURCES}"
+            "process it. If it is a text file in another encoding (such as Latin-1 or "
+            f"Windows-1251), save it with the encoding UTF-8 first. {_SOURCES}"
         ) from None
     return TEXT
 
