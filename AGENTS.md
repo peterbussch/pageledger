@@ -77,17 +77,13 @@ Three assertions that bite during routine changes:
   mocked binaries don't leak between tests. Keep new subprocess caches on
   that list.
 
-## GitHub workflow
+## Review HTML UI
 
-Use GitHub's native features throughout work on this repository, including
-issues, pull requests, Actions checks, review threads, and releases where they
-fit the task. Read and assess existing Copilot review findings during development
-and review: verify them against the code and address substantive issues. Request
-or re-request a Copilot review only when Peter asks.
-
-Before merging, read all reviews and inline comments alongside the check
-results. Check again before publishing through the protected release environment.
-Passing checks do not mean reviews are complete or their findings resolved.
+- `pageledger/review_html.py` generates a self-contained, offline HTML/CSS/JS
+  review sheet. Read [DESIGN.md](DESIGN.md) and load `frontend-design` and
+  `modern-web-guidance` before changing its markup, styles, or client JS.
+- Keep `buildCsv` pure (tested with Node against `review --apply`) and keep
+  zero external font/script/CDN requests.
 
 ## Constraints for changes
 - Core stays dependency-light: PyYAML only; `pypdf[crypto]` behind the `[pdf]` extra.
