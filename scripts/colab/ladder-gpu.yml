@@ -30,23 +30,27 @@ processing:
       reasoning_effort: none
       timeout_seconds: 600
       max_image_side: 2048
-      max_tokens: 8192
+      max_tokens: 16384
   image:
     adapter: vision
     adapter_options:
       base_url: http://127.0.0.1:20128/v1
       model: agy/gemini-4-hydrogen-medium
       env_key: OMNIROUTE_API_KEY
-      timeout_seconds: 300
+      timeout_seconds: 600
       max_image_side: 2048
+      max_tokens: 16384
+      reasoning_effort: low
   second_opinion:
     adapter: vision
     adapter_options:
       base_url: http://127.0.0.1:20128/v1
       model: agy/gemini-4-neon-medium
       env_key: OMNIROUTE_API_KEY
-      timeout_seconds: 300
+      timeout_seconds: 600
       max_image_side: 2048
+      max_tokens: 16384
+      reasoning_effort: low
   escalate_on: [hold, rough, disagreement]
   lexicon:
     provider: pymorphy3

@@ -5,6 +5,11 @@
 # budget: a page that needs them pauses the job, and the Mac mini resumes it in
 # the same folder with `--raise-limit max_image_pages=N` (scripts/colab/image_rung.py).
 # Every path below is under the mirror root, which is the same on both machines.
+#
+# reasoning_effort: low. At the gateway's default effort, Hydrogen spent all 16,384
+# output tokens (OmniRoute's cap) on reasoning for a dense 1897 table page and wrote
+# no text; the job halted with MODEL_OUTPUT_TRUNCATED. At low it read the same two
+# pages whole (pilot, 2026-12-09).
 schema_version: "0.1"
 processing:
   local_ocr:
@@ -24,16 +29,20 @@ processing:
       base_url: http://127.0.0.1:20128/v1
       model: agy/gemini-4-hydrogen-medium
       env_key: OMNIROUTE_API_KEY
-      timeout_seconds: 300
+      timeout_seconds: 600
       max_image_side: 2048
+      max_tokens: 16384
+      reasoning_effort: low
   second_opinion:
     adapter: vision
     adapter_options:
       base_url: http://127.0.0.1:20128/v1
       model: agy/gemini-4-neon-medium
       env_key: OMNIROUTE_API_KEY
-      timeout_seconds: 300
+      timeout_seconds: 600
       max_image_side: 2048
+      max_tokens: 16384
+      reasoning_effort: low
   escalate_on: [hold, rough, disagreement]
   lexicon:
     provider: pymorphy3
