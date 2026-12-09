@@ -44,7 +44,12 @@ from pathlib import Path
 
 SYNC_SECONDS = 300
 VENV = Path("/content/pl-venv")
-APT_PACKAGES = ["poppler-utils", "rclone", "tesseract-ocr"]
+APT_PACKAGES = ["rclone"]
+# The Mac mini's builds of the OCR tools, from conda-forge. With Ubuntu's Tesseract 5.3.4,
+# 54 of 56 pilot pages read differently from the Mini's 5.5.2 (mean similarity 0.77).
+TOOLS = Path("/content/ocr-tools")
+TOOL_SPECS = ["tesseract=5.5.2", "leptonica=1.87.0", "poppler=26.11.0"]
+MICROMAMBA_URL = "https://micro.mamba.pm/api/micromamba/linux-64/latest"
 LOCK_FILE = ".resume.lock"
 FINISHED = {"completed", "paused_budget"}
 
@@ -86,6 +91,7 @@ def pageledger(*args: str) -> subprocess.CompletedProcess:
 
 
 def tool_env(mirror: Path) -> None:
+    os.environ["PATH"] = f"{TOOLS / 'bin'}:{os.environ['PATH']}"
     os.environ["TESSDATA_PREFIX"] = str(mirror / "runtime" / "tessdata")
     os.environ["OMP_THREAD_LIMIT"] = "1"
 
@@ -99,6 +105,7 @@ def setup(args: argparse.Namespace) -> None:
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     sh("apt-get", "update", "-qq")
     sh("apt-get", "install", "-y", "-qq", *APT_PACKAGES)
+    install_tools()
     runtime.mkdir(parents=True, exist_ok=True)
     sh("rclone", "copy", "--checkers", "8", f"{args.drive_root}/runtime", str(runtime))
     check_manifest(runtime)
@@ -132,6 +139,7 @@ def setup(args: argparse.Namespace) -> None:
     versions = {
         "pageledger": pageledger("--version").stdout.strip(),
         "tesseract": sh("tesseract", "--version", capture=True).stdout.splitlines()[0],
+        "pdftoppm": sh("pdftoppm", "-v", capture=True).stderr.splitlines()[0],
         "langs": sh("tesseract", "--list-langs", capture=True).stdout.splitlines()[1:],
         "commit": args.commit,
     }
@@ -246,6 +254,29 @@ def start_reader(log_dir: Path) -> None:
             return
         time.sleep(20)
     raise SystemExit("reader: vLLM did not serve qwen4-35b-a3b within an hour; see vllm.log")
+
+
+def install_tools() -> None:
+    """Install TOOL_SPECS into TOOLS with micromamba, unless an earlier setup did."""
+    if (TOOLS / "bin" / "tesseract").exists():
+        return
+    mamba = Path("/content/micromamba")
+    mamba.mkdir(exist_ok=True)
+    subprocess.run(
+        f"curl -fsSL {MICROMAMBA_URL} | tar -xj -C {mamba} bin/micromamba", shell=True, check=True
+    )
+    sh(
+        str(mamba / "bin/micromamba"),
+        "create",
+        "-y",
+        "-q",
+        "-p",
+        str(TOOLS),
+        "-c",
+        "conda-forge",
+        "--override-channels",
+        *TOOL_SPECS,
+    )
 
 
 def check_manifest(runtime: Path) -> None:
