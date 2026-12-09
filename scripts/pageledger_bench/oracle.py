@@ -1011,7 +1011,7 @@ def _letter_token_lengths(text: str) -> list[int]:
 
 def _expected_text_metrics(text: str, token_lengths: list[int]) -> dict[str, Any]:
     character_count = len(text)
-    suspicious = sum(_suspicious_symbol(character) for character in text)
+    suspicious = sum(_suspicious_symbol(character) for character in _blank_table_pipes(text))
     letter_count = sum(unicodedata.category(char).startswith("L") for char in text)
     latin_count = sum(
         unicodedata.category(char).startswith("L") and "LATIN" in unicodedata.name(char, "")
@@ -1121,6 +1121,31 @@ def _private_use_outside_bullets(text: str) -> int:
                 continue
             count += not (position == 0 and body[1:2].strip() == "")
     return count
+
+
+def _is_delimiter_row(line: str) -> bool:
+    cells = line.strip()
+    if "|" not in cells:
+        return False
+    cells = cells.removeprefix("|").removesuffix("|")
+    return all(re.fullmatch(r"\s*:?-{3,}:?\s*", cell) for cell in cells.split("|"))
+
+
+def _blank_table_pipes(text: str) -> str:
+    """Markdown tables (a piped line, a delimiter row, piped rows) without their pipes."""
+    lines = text.split("\n")
+    blank = [False] * len(lines)
+    for index in range(len(lines) - 1):
+        if blank[index] or "|" not in lines[index] or not _is_delimiter_row(lines[index + 1]):
+            continue
+        end = index
+        while end < len(lines) and "|" in lines[end]:
+            blank[end] = True
+            end += 1
+    return "\n".join(
+        line.replace("|", " ") if blanked else line
+        for line, blanked in zip(lines, blank, strict=True)
+    )
 
 
 def _suspicious_symbol(character: str) -> bool:

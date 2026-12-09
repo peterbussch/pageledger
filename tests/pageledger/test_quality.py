@@ -337,6 +337,57 @@ def test_suspicious_symbol_density_triggers_warning(tmp_path):
     assert entries[0]["text_quality"]["suspicious_symbol_ratio"] >= 0.03
 
 
+TABLE_READING = """\
+Губернія | Мужчинъ | Женщинъ
+--- | ---: | ---:
+Владимірская | 624 | 891
+Костромская | 512 | 730
+
+| Уѣздъ | Всего |
+|---|---|
+| Шуйскій | 1 204 |
+| Ковровскій | 987 |
+| Муромскій | 1 115 |
+"""
+
+
+def test_markdown_table_pipes_are_not_suspicious_symbols(tmp_path):
+    """A model's Markdown table is structure; the same pipes scattered are garble."""
+    scattered = "\n".join(
+        line for line in TABLE_READING.splitlines() if not set(line) <= set("|-: ")
+    )
+    entries = {}
+    for name, text in (
+        ("table", TABLE_READING),
+        ("scattered", scattered),
+        ("garbled", TABLE_READING.replace("624", "6{2}4")),
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "page.txt").write_text(text, encoding="utf-8")
+        out_dir = _run(
+            [folder / "page.txt"],
+            textwrap.dedent("""\
+                schema_version: "0.1"
+                taxonomy:
+                  page_types:
+                    prose:
+                      default_action: transcribe_text
+                run:
+                  adapter: text
+            """),
+            folder,
+        )
+        (entries[name],) = map(json.loads, (out_dir / "quality.jsonl").read_text().splitlines())
+    assert entries["table"]["text_quality"]["suspicious_symbol_count"] == 0
+    assert "suspicious_symbol_density" not in entries["table"]["warnings"]
+    # Without delimiter rows the lines are not a table, and their pipes count.
+    assert entries["scattered"]["text_quality"]["suspicious_symbol_count"] >= 5
+    assert "suspicious_symbol_density" in entries["scattered"]["warnings"]
+    # Garble inside a table still counts.
+    assert entries["garbled"]["text_quality"]["suspicious_symbol_count"] == 2
+
+
 # =========================================================================
 # Fragmented text (lexical shape)
 # =========================================================================

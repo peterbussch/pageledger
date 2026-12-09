@@ -405,7 +405,9 @@ def _text_quality_metrics(
     control_character_count = sum(
         1 for char in text if ord(char) < 32 and char not in {"\n", "\r", "\t", "\f"}
     )
-    suspicious_symbol_count = sum(1 for char in text if _is_suspicious_symbol(char))
+    suspicious_symbol_count = sum(
+        1 for char in _without_table_pipes(text) if _is_suspicious_symbol(char)
+    )
     if token_lengths is None:
         token_lengths = _alphabetic_token_lengths(text)
     alpha_token_count = len(token_lengths)
@@ -616,6 +618,30 @@ def mark_repeated_page_text(entries: list[dict[str, Any]], keys: dict[str, str])
         if key is not None and counts[key] >= _REPEATED_TEXT_MIN_PAGES:
             if "repeated_page_text" not in entry["warnings"]:
                 entry["warnings"].append("repeated_page_text")
+
+
+# A Markdown table's delimiter row: "| --- | :---: |", outer pipes optional, one or more cells.
+_TABLE_DELIMITER_ROW = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+(?:\s*:?-{3,}:?\s*)?$")
+
+
+def _without_table_pipes(text: str) -> str:
+    """The text with the cell pipes of each Markdown table blanked.
+
+    A vision reader writes a table as Markdown: a header row, a delimiter row, then
+    rows. Its pipes are structure, not stray symbols. On LedgerBench Gold dev they made
+    ``suspicious_symbol_density`` the only hold on 44 of 56 model readings. Pipes
+    outside such a table, as in a damaged text layer, still count.
+    """
+    lines = text.split("\n")
+    index = 0
+    while index < len(lines) - 1:
+        if "|" not in lines[index] or not _TABLE_DELIMITER_ROW.match(lines[index + 1]):
+            index += 1
+            continue
+        while index < len(lines) and "|" in lines[index]:
+            lines[index] = lines[index].replace("|", " ")
+            index += 1
+    return "\n".join(lines)
 
 
 def _is_suspicious_symbol(char: str) -> bool:

@@ -24,6 +24,11 @@ and, from 1.0, [stability](docs/stability.md).
   1897 table pages, a page it had read whole in another job. Either left the
   rest of the volume unread. See
   [failed remote reads](docs/processing-spec.md#failed-remote-reads).
+- `suspicious_symbol_density` no longer counts the cell pipes of a Markdown
+  table. A vision model writes a table that way, so its reading was held as
+  damaged and the job selected the OCR instead: on LedgerBench Gold dev this
+  was the only hold on 44 of 56 model readings, whose text scored 0.66 against
+  0.23 for the text selected. Readings already recorded keep their warnings.
 
 ## 0.9.1 - 2026-11-15
 

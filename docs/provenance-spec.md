@@ -198,7 +198,7 @@ not garble.
 |---|---|---|
 | `replacement_character_count` | integer | Count of `\ufffd` replacement characters. |
 | `control_character_count` | integer | Non-whitespace control characters below U+0020. |
-| `suspicious_symbol_count` | integer | Explicit extraction-garble markers plus Unicode symbols outside letter, mark, number, punctuation, and separator categories, except documented common typography. |
+| `suspicious_symbol_count` | integer | Explicit extraction-garble markers plus Unicode symbols outside letter, mark, number, punctuation, and separator categories, except documented common typography. The cell pipes of a Markdown table (a row with `\|`, then a delimiter row such as `\| --- \| --- \|`, then the rows that follow with `\|`) are not counted. |
 | `suspicious_symbol_ratio` | number (0–1) | `suspicious_symbol_count / character_count`. |
 | `alpha_token_count` | integer | Unicode letter tokens on the page; combining marks remain attached to their base-letter token. |
 | `mean_token_length` | number or null | Mean Unicode letter-plus-mark token length; null with no tokens. The `<3` warning boundary is a fragment-noise heuristic, not a cross-language quality score. |
