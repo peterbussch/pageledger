@@ -1,0 +1,46 @@
+# The PageLedger ladder for the Foundry campaign's scanned volumes (handoff 04).
+#
+# Colab reads the literal rungs: the PDF's own text, Tesseract rus+orus, then
+# RapidOCR PP-OCRv5 Cyrillic. The image stages are configured with a zero
+# budget: a page that needs them pauses the job, and the Mac mini resumes it in
+# the same folder with `--raise-limit max_image_pages=N` (scripts/colab/image_rung.py).
+# Every path below is under the mirror root, which is the same on both machines.
+schema_version: "0.1"
+processing:
+  local_ocr:
+    adapter: pdf_ocr
+    adapter_options:
+      lang: rus+orus
+      dpi: 300
+  second_ocr:
+    adapter: rapidocr
+    adapter_options:
+      rec_model_dir: /Users/peterbusscher/Archives/foundry-2026-12/pl-work/runtime/models/cyrillic_PP-OCRv5_mobile_rec_onnx
+      det_model_dir: /Users/peterbusscher/Archives/foundry-2026-12/pl-work/runtime/models/PP-OCRv5_mobile_det_onnx
+      max_side: 3200
+  image:
+    adapter: vision
+    adapter_options:
+      base_url: http://127.0.0.1:20128/v1
+      model: agy/gemini-4-hydrogen-medium
+      env_key: OMNIROUTE_API_KEY
+      timeout_seconds: 300
+      max_image_side: 2048
+  second_opinion:
+    adapter: vision
+    adapter_options:
+      base_url: http://127.0.0.1:20128/v1
+      model: agy/gemini-4-neon-medium
+      env_key: OMNIROUTE_API_KEY
+      timeout_seconds: 300
+      max_image_side: 2048
+  escalate_on: [hold, rough, disagreement]
+  lexicon:
+    provider: pymorphy3
+    language: ru
+    rough_below: 0.95
+  batch:
+    pages: 16
+    concurrent: 2
+  limits:
+    max_image_pages: 0
