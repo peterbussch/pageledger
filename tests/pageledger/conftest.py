@@ -34,14 +34,21 @@ def _no_dns(monkeypatch):
     monkeypatch.setattr(iiif, "_addresses", lambda host: ["93.184.215.14"])
 
 
-# Taken before any test patches one of them.
-_SUBPROCESS_CACHES = (
-    adapters_module._tesseract_model_string,
-    adapters_module._tesseract_installed_langs,
-    adapters_module._pypdf_model_string,
-    adapters_module._pdftoppm_model_string,
-    adapters_module._pdftoppm_problem,
-)
+# Taken before any test patches one of them; each is cleared by name, as the repo
+# invariant in test_repo_invariants.py reads this file for those names.
+_tesseract_model_string = adapters_module._tesseract_model_string
+_tesseract_installed_langs = adapters_module._tesseract_installed_langs
+_pypdf_model_string = adapters_module._pypdf_model_string
+_pdftoppm_model_string = adapters_module._pdftoppm_model_string
+_pdftoppm_problem = adapters_module._pdftoppm_problem
+
+
+def _clear_subprocess_caches() -> None:
+    _tesseract_model_string.cache_clear()
+    _tesseract_installed_langs.cache_clear()
+    _pypdf_model_string.cache_clear()
+    _pdftoppm_model_string.cache_clear()
+    _pdftoppm_problem.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -51,11 +58,9 @@ def _clear_adapter_identity_caches():
     They are keyed on binary paths that mocked tests fake identically, so a
     warm cache would let one test's fake answers satisfy another's.
     """
-    for cached in _SUBPROCESS_CACHES:
-        cached.cache_clear()
+    _clear_subprocess_caches()
     yield
-    for cached in _SUBPROCESS_CACHES:
-        cached.cache_clear()
+    _clear_subprocess_caches()
 
 
 @pytest.fixture(autouse=True)
