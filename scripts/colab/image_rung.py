@@ -52,6 +52,7 @@ OMNIROUTE = "http://127.0.0.1:20128/v1"
 CANARY_MODEL = "agy/gemini-4-hydrogen-medium"
 CANARY_SECONDS = 120
 SYNC_SECONDS = 300
+POLL_SECONDS = 300
 DAY_JOBS, NIGHT_JOBS = 4, 1
 NIGHT = (datetime.time(2, 15), datetime.time(4, 45))
 MIN_FREE_GIB, MAX_STAGING_GIB = 30, 10
@@ -288,9 +289,13 @@ class ImageRung:
                     running.add(future)
                     started += 1
                     say(f"{volume['sha12']}: image rung started")
-                if not running and (reason or once or not queue):
+                if not running and (reason or (once and not queue)):
                     say(f"stopping: {reason or 'no paused jobs left'}")
                     break
+                if not running:
+                    # Nothing to wait on: look for newly paused jobs on Drive again later.
+                    time.sleep(POLL_SECONDS)
+                    continue
                 done, running = concurrent.futures.wait(running, timeout=60)
                 for future in done:
                     record = future.result()
