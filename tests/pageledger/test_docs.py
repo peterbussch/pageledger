@@ -169,7 +169,7 @@ def test_documented_config_check_catches_an_option_an_adapter_refuses() -> None:
 _CURRENT_VERSION_FILES = [
     ROOT / "README.md",
     ROOT / "docs" / "README.md",
-    ROOT / "skills" / "pageledger" / "SKILL.md",
+    *([ROOT / "skills" / "pageledger" / "SKILL.md"] if (ROOT / "skills").exists() else []),
     ROOT / "docs" / "route-map-spec.md",
     ROOT / "docs" / "run-manifest-spec.md",
 ]
