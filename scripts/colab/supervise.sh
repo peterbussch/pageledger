@@ -28,7 +28,8 @@ mkdir -p "$VAR"
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { echo "[$(ts)] $*" | tee -a "$LOG"; }
-colab() { "$COLAB_BIN" --auth adc --config "$CONFIG" "$@" </dev/null; }
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+colab() { limit 300 "$COLAB_BIN" --auth adc --config "$CONFIG" "$@" </dev/null; }
 on_drive() { rclone lsf "$RUN_REMOTE/$1" 2>/dev/null | grep -q .; }
 auth_error() { grep -Eiq 'invalid_grant|reauth|unauthenticated|(^|[^0-9])40[13]([^0-9]|$)' "$1"; }
 
@@ -43,8 +44,8 @@ while true; do
   if on_drive DONE.json; then
     say "DONE.json on Drive; stopping $SESSION"; colab stop -s "$SESSION" || true; exit 0
   fi
-  if echo "print('alive')" | "$COLAB_BIN" --auth adc --config "$CONFIG" exec -s "$SESSION" \
-      --timeout 60 >"$OUT" 2>&1; then
+  if echo "print('alive')" | limit 120 "$COLAB_BIN" --auth adc --config "$CONFIG" exec \
+      -s "$SESSION" --timeout 60 >"$OUT" 2>&1; then
     FAILS=0
   else
     FAILS=$((FAILS + 1))

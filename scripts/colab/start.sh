@@ -90,7 +90,10 @@ if (( DRY_RUN )); then
   exit 0
 fi
 
-colab() { "$COLAB_BIN" --auth adc --config "$CONFIG" "$@" </dev/null; }
+# Every call has a hard limit: `colab exec` has hung for 15 minutes on a fresh VM despite
+# --timeout 60. perl's alarm ends the call; the shell sees exit 142.
+colab() { perl -e 'alarm shift; exec @ARGV' "${PL_COLAB_LIMIT:-600}" \
+  "$COLAB_BIN" --auth adc --config "$CONFIG" "$@" </dev/null; }
 if ! colab sessions 2>/dev/null | grep -Fq "[$SESSION] "; then
   if [[ -n "$GPU" ]]; then colab new -s "$SESSION" --gpu "$GPU"; else colab new -s "$SESSION" --high-mem; fi
 fi
