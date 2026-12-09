@@ -1031,13 +1031,17 @@ image is evidence, not a reading. A page whose retry fails the same way is held
 as `provider_failure` for review, and the job goes on to its other pages. Any
 failure of the optional `second_opinion` witness holds only its page. A quota
 failure (`MODEL_QUOTA`, HTTP 429) of the `image` stage, a partial output that
-kept text (a reading cut off at `max_tokens`, say), and an outcome
-the job cannot know still halt the job.
-A page the image reader declines (`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`)
-is not requested again: asking again buys the same answer. It is held as
-`provider_failure` with any partial reading kept as evidence, and the job goes
-on to its other pages. Before this, one refused page halted the job and left the
-rest of the document unread; jobs that halted that way stay halted.
+kept text from any other failure, and an outcome the job cannot know still halt
+the job.
+A page the image reader declines (`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`),
+or whose reading runs past `max_tokens` (`MODEL_OUTPUT_TRUNCATED`), is not
+requested again: the same request buys the same answer, or the same toss of a
+coin. It is held as `provider_failure` with any partial reading kept as
+evidence, never selected, and the job goes on to its other pages. Before this,
+one such page halted the job and left the rest of the document unread; jobs that
+halted that way stay halted. A cut-off reading still says that `max_tokens`, or
+the model's reasoning, may be set wrong for the document: when many pages are
+held for it, read them again in a new job with other settings, or in tiles.
 
 A page read in tiles follows the same rules, with two additions. A tile the
 model will not read (cut off, filtered, invalid, or empty where the layout

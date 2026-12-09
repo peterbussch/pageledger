@@ -594,6 +594,7 @@ def test_token_budget_accumulates_across_local_and_ocr(setup):
 
 
 def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monkeypatch):
+    # A reading cut off at max_tokens holds its page; the job goes on to the others.
     from pageledger.adapters import AdapterFailure
 
     original = StageAdapter.extract
@@ -605,7 +606,7 @@ def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monk
         return result
 
     monkeypatch.setattr(StageAdapter, "extract", clipped)
-    assert launch(setup)["status"] == "halted"
+    assert launch(setup)["status"] == "completed"
     job = read_record(setup[2] / "job.json")
     page = job["pages"][1]
     assert page["disposition"] == "provider_failure"
@@ -614,7 +615,7 @@ def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monk
     assert partial["failure"]["code"] == "MODEL_OUTPUT_TRUNCATED"
     assert (setup[2] / partial["raw_artifact"]).read_text() == TEXT
     calls = list(setup[3]["calls"])
-    assert resume_job(setup[2])["status"] == "halted"
+    assert resume_job(setup[2])["status"] == "completed"
     assert setup[3]["calls"] == calls
     assert verify_job(setup[2])["status"] == "pass"
     (setup[2] / partial["raw_artifact"]).unlink()
@@ -1816,9 +1817,14 @@ def _failing_image(monkeypatch, fails):
     monkeypatch.setattr(StageAdapter, "extract", flaky)
 
 
-@pytest.mark.parametrize("code", ["MODEL_CONTENT_FILTERED", "MODEL_RECITATION"])
-def test_a_page_the_image_reader_refuses_is_held_and_the_job_goes_on(setup, monkeypatch, code):
-    # One refused page must not leave the rest of a volume unread; it is not asked again.
+@pytest.mark.parametrize(
+    "code", ["MODEL_CONTENT_FILTERED", "MODEL_RECITATION", "MODEL_OUTPUT_TRUNCATED"]
+)
+def test_a_page_the_image_reader_refuses_or_cuts_off_is_held_and_the_job_goes_on(
+    setup, monkeypatch, code
+):
+    # One refused or cut-off page must not leave the rest of a volume unread. It is not
+    # asked again: the same request buys the same answer, or the same toss of a coin.
     _failing_image(monkeypatch, {2: 1, "code": code})
     assert launch(setup)["status"] == "completed"
     pages = read_record(setup[2] / "job.json")["pages"]

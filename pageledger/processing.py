@@ -1157,9 +1157,12 @@ CONCURRENT_STAGES = ("image", "second_opinion")
 TRANSIENT_FAILURES = frozenset(
     {"MODEL_TIMEOUT", "MODEL_HTTP_ERROR", "MODEL_NETWORK_ERROR", "MODEL_UNAVAILABLE"}
 )
-# A reader that declines a page: asking again buys the same answer. The page is held and
-# the job goes on, so one refused page does not leave the rest of a document unread.
-REFUSALS = frozenset({"MODEL_CONTENT_FILTERED", "MODEL_RECITATION"})
+# A reader that declines a page, or runs past max_tokens on it: asking again with the same
+# settings buys the same answer, or the same toss of a coin. The page is held and the job
+# goes on, so one such page does not leave the rest of a document unread.
+NOT_ASKED_AGAIN = frozenset(
+    {"MODEL_CONTENT_FILTERED", "MODEL_RECITATION", "MODEL_OUTPUT_TRUNCATED"}
+)
 
 
 def _attempt_allowance(job: dict) -> int:
@@ -1596,7 +1599,7 @@ def _failure_action(job: dict, root: Path, stage: dict) -> str:
         # is a page read in tiles that stopped after some tiles were paid for:
         # reading it again would buy those tiles again.
         refused = all(
-            (attempt.get("failure") or {}).get("code") in REFUSALS for attempt in failures
+            (attempt.get("failure") or {}).get("code") in NOT_ASKED_AGAIN for attempt in failures
         )
         if stage["stage"] in {"second_opinion", "local_image"} or (
             stage["stage"] == "image" and (refused or (transient and (unread or "tiles" in stage)))

@@ -17,10 +17,13 @@ and, from 1.0, [stability](docs/stability.md).
 ### Changed
 
 - A page the image reader declines (`MODEL_CONTENT_FILTERED`,
-  `MODEL_RECITATION`) is held as `provider_failure` and the job goes on to its
-  other pages; it used to halt the job. A hosted Gemini model ended 1 of 4 page
-  reads of a printed census form this way, which left the rest of the volume
-  unread. See [failed remote reads](docs/processing-spec.md#failed-remote-reads).
+  `MODEL_RECITATION`) or cuts off at `max_tokens` (`MODEL_OUTPUT_TRUNCATED`)
+  is held as `provider_failure` and the job goes on to its other pages; it used
+  to halt the job. A hosted Gemini model ended 1 of 4 page reads of a printed
+  census form with a refusal, and ran past its output limit on 1 of 16 dense
+  1897 table pages, a page it had read whole in another job. Either left the
+  rest of the volume unread. See
+  [failed remote reads](docs/processing-spec.md#failed-remote-reads).
 
 ## 0.9.1 - 2026-11-15
 
