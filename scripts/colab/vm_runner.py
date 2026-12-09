@@ -413,8 +413,16 @@ class Runner:
         return record
 
     def watch(self, job: Path, sha12: str, stop: threading.Event) -> None:
+        # PageLedger replaces a record by rename while a copy is under way; rclone then
+        # skips the file ("source file is being updated") and the copy on Drive lacks a
+        # page receipt that resume requires. Hard links fix one moment of the folder:
+        # a later rename does not change them, so the copy on Drive is that moment's job.
+        snapshot = self.scratch / f"{sha12}.snapshot"
         while not stop.wait(SYNC_SECONDS):
             if (job / "job.json").is_file():
+                shutil.rmtree(snapshot, ignore_errors=True)
+                if sh("cp", "-al", str(job), str(snapshot), check=False).returncode != 0:
+                    continue
                 sh(
                     "rclone",
                     "sync",
@@ -424,10 +432,11 @@ class Runner:
                     "--create-empty-src-dirs",
                     "--exclude",
                     LOCK_FILE,
-                    str(job),
+                    str(snapshot),
                     f"{self.job_remote(sha12)}/job",
                     check=False,
                 )
+        shutil.rmtree(snapshot, ignore_errors=True)
 
     @staticmethod
     def outcome(result: subprocess.CompletedProcess) -> dict:

@@ -265,7 +265,14 @@ class ImageRung:
 
     @staticmethod
     def sync_while(job: Path, remote: str, stop: threading.Event) -> None:
+        # Copy a clone of the job, not the live folder: a record replaced by rename
+        # during the copy would be skipped (see vm_runner.Runner.watch). APFS clones
+        # (cp -c) cost no space until the job changes.
+        snapshot = job.with_name(f"{job.name}.snapshot")
         while not stop.wait(SYNC_SECONDS):
+            shutil.rmtree(snapshot, ignore_errors=True)
+            if subprocess.run(["cp", "-Rc", str(job), str(snapshot)]).returncode != 0:
+                continue
             rclone(
                 "sync",
                 "--checkers",
@@ -273,10 +280,11 @@ class ImageRung:
                 "--create-empty-src-dirs",
                 "--exclude",
                 ".resume.lock",
-                str(job),
+                str(snapshot),
                 f"{remote}/job",
                 check=False,
             )
+        shutil.rmtree(snapshot, ignore_errors=True)
 
     def run(self, once: bool, limit: int | None, namespaces: list[str]) -> None:
         stop = threading.Event()
