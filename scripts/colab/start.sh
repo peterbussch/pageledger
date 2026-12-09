@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Start one PageLedger shard on a Colab VM, detached. Runs on the Mac.
 #
-#   bash scripts/colab/start.sh SESSION RUN_ID SHARD [--gpu GPU] [--ladder FILE] [--workers N] [--dry-run]
+#   bash scripts/colab/start.sh SESSION RUN_ID SHARD [--gpu GPU] [--ladder FILE] [--workers N]
+#                               [--reader qwen4] [--namespace NAME] [--dry-run]
+# --namespace NAME keeps a variant's jobs in DRIVE_ROOT/NAME/pageledger-jobs/ and held-pages/.
+# --reader qwen4 (with --gpu G4 and --ladder ladder-gpu.yml) serves Qwen4-35B-A3B on the VM
+# with vLLM, the image rung that ladder-gpu.yml reads before Hydrogen.
 #
 # Follows MapBot's colab_start_e4.sh: only the gdrive section of the local rclone
 # config goes to the VM (mode 600, never printed), with vm_runner.py, vm_launch.sh
@@ -17,12 +21,14 @@ set -euo pipefail
 
 [[ $# -ge 3 ]] || { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 SESSION="$1"; RUN_ID="$2"; SHARD="$3"; shift 3
-GPU=""; LADDER=""; WORKERS=""; DRY_RUN=0
+GPU=""; LADDER=""; WORKERS=""; READER="none"; NAMESPACE=""; DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gpu) GPU="$2"; shift 2 ;;
     --ladder) LADDER="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
+    --reader) READER="$2"; shift 2 ;;
+    --namespace) NAMESPACE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "ERROR: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -54,8 +60,9 @@ rclone lsf "$DRIVE_ROOT/runtime/pageledger-$COMMIT.tar" | grep -q . \
   || { echo "ERROR: runtime/pageledger-$COMMIT.tar is not on Drive" >&2; exit 3; }
 
 ARGS=(--mirror "$MIRROR" --drive-root "$DRIVE_ROOT" --commit "$COMMIT" --shard "$SHARD"
-  --run-id "$RUN_ID" --ladder "/content/pl-colab/$(basename "$LADDER")")
+  --run-id "$RUN_ID" --ladder "/content/pl-colab/$(basename "$LADDER")" --reader "$READER")
 [[ -n "$WORKERS" ]] && ARGS+=(--workers "$WORKERS")
+[[ -n "$NAMESPACE" ]] && ARGS+=(--namespace "$NAMESPACE")
 python3 - "$TMP/start.py" "${ARGS[@]}" <<'PY'
 import json, sys
 argv = json.dumps(["bash", "/content/pl-colab/vm_launch.sh", *sys.argv[2:]])

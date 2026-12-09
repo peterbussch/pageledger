@@ -137,8 +137,115 @@ def setup(args: argparse.Namespace) -> None:
     }
     if not {"rus", "orus"} <= set(versions["langs"]):
         raise SystemExit(f"tessdata lacks rus or orus: {versions['langs']}")
+    if args.reader == "qwen4":
+        start_reader(Path(__file__).parent)
+        versions["reader"] = f"{READER_MODEL}@{READER_REVISION}"
     (mirror / "setup.json").write_text(json.dumps(versions, indent=2) + "\n")
     say(f"setup done: {versions}")
+
+
+def folder_digest(folder: Path, names: list[str]) -> str:
+    """SHA-256 of a folder source: one "SHA256  NAME" line per file, names sorted."""
+    lines = "".join(f"{sha256_of(folder / name)}  {name}\n" for name in sorted(names))
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def fetch_source(drive_root: str, item: dict, source_dir: Path) -> Path:
+    """Copy a shard item's source from Drive into source_dir and check its SHA-256.
+
+    An item with "include" is a folder source: only the named files are copied, and
+    PageLedger reads them as one document in file-name order.
+    """
+    remote = f"{drive_root.split(':')[0]}:{item['drive_path']}"
+    shutil.rmtree(source_dir, ignore_errors=True)
+    source_dir.mkdir(parents=True)
+    if item.get("include"):
+        source = source_dir / Path(item["drive_path"]).name
+        names = source_dir.parent / f"{source_dir.name}.files"
+        names.write_text("\n".join(item["include"]) + "\n")
+        sh("rclone", "copy", "--files-from", str(names), remote, str(source))
+        names.unlink()
+        digest = folder_digest(source, item["include"])
+    else:
+        source = source_dir / Path(item["drive_path"]).name
+        sh("rclone", "copyto", remote, str(source))
+        digest = sha256_of(source)
+    if digest != item["sha256"]:
+        raise RuntimeError(f"{source.name}: SHA-256 differs from the shard's")
+    return source
+
+
+READER_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+READER_REVISION = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+READER_VENV = Path("/content/vllm-venv")
+
+
+def start_reader(log_dir: Path) -> None:
+    """Serve Qwen4-35B-A3B (FP8) with vLLM on 127.0.0.1:8000 for ladder-gpu.yml.
+
+    The command is the vLLM recipe's rtx_pro_6000 preset (recipes.vllm.ai), with a
+    pinned revision and a 32k context: a page image and its reading fit in it.
+    """
+    subprocess.run([sys.executable, "-m", "uv", "venv", str(READER_VENV)], check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(READER_VENV / "bin/python"),
+            "-U",
+            "vllm",
+            "--torch-backend=auto",
+            "--extra-index-url",
+            "https://wheels.vllm.ai/nightly",
+        ],
+        check=True,
+    )
+    log = (log_dir / "vllm.log").open("ab")
+    subprocess.Popen(
+        [
+            str(READER_VENV / "bin/vllm"),
+            "serve",
+            READER_MODEL,
+            "--revision",
+            READER_REVISION,
+            "--served-model-name",
+            "qwen4-35b-a3b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8000",
+            "--trust-remote-code",
+            "--enable-prefix-caching",
+            "--tensor-parallel-size",
+            "1",
+            "--max-model-len",
+            "32768",
+            "--disable-flashinfer-autotune",
+            "--kv-cache-dtype",
+            "nvfp4",
+            "--attention-config.indexer_kv_dtype",
+            "fp8",
+            "--reasoning-parser",
+            "qwen4",
+        ],
+        env=dict(os.environ, VLLM_USE_RUST_FRONTEND="1"),
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.time() + 3600
+    while time.time() < deadline:
+        probe = sh("curl", "-sf", "http://127.0.0.1:8000/v1/models", check=False, capture=True)
+        if probe.returncode == 0 and "qwen4-35b-a3b" in probe.stdout:
+            say("reader: qwen4-35b-a3b is serving on 127.0.0.1:8000")
+            return
+        time.sleep(20)
+    raise SystemExit("reader: vLLM did not serve qwen4-35b-a3b within an hour; see vllm.log")
 
 
 def check_manifest(runtime: Path) -> None:
@@ -158,6 +265,12 @@ class Runner:
         self.mirror = Path(args.mirror)
         self.drive = args.drive_root
         self.run_remote = f"{self.drive}/runner/{args.run_id}"
+        # A namespace keeps a variant's jobs (a pilot of another ladder) apart from the
+        # main run's, on Drive and under the mirror, where the Mini resumes them.
+        prefix = f"{args.namespace}/" if args.namespace else ""
+        self.jobs_remote = f"{self.drive}/{prefix}pageledger-jobs"
+        self.held_remote = f"{self.drive}/{prefix}held-pages"
+        self.jobs_local = self.mirror / "jobs" / (args.namespace or "main")
         self.config = Path(args.config).resolve()
         self.workers = args.workers
         self.scratch = self.mirror / "scratch"
@@ -170,7 +283,7 @@ class Runner:
         return on_drive(f"{self.run_remote}/STOP")
 
     def job_remote(self, sha12: str) -> str:
-        return f"{self.drive}/pageledger-jobs/{sha12}"
+        return f"{self.jobs_remote}/{sha12}"
 
     def sync_job(self, job: Path, sha12: str) -> None:
         sh(
@@ -193,12 +306,8 @@ class Runner:
             return {"sha12": sha12, "status": "skipped_done"}
         started = time.time()
         source_dir = self.mirror / "src" / sha12
-        job = self.mirror / "jobs" / sha12
-        source = source_dir / Path(item["drive_path"]).name
-        source_dir.mkdir(parents=True, exist_ok=True)
-        sh("rclone", "copyto", f"{self.drive.split(':')[0]}:{item['drive_path']}", str(source))
-        if sha256_of(source) != sha:
-            raise RuntimeError(f"{source.name}: SHA-256 differs from the shard's")
+        job = self.jobs_local / sha12
+        source = fetch_source(self.drive, item, source_dir)
         shutil.rmtree(job, ignore_errors=True)
         restored = on_drive(f"{remote}/job/job.json")
         if restored:
@@ -228,6 +337,7 @@ class Runner:
             "sha256": sha,
             "sha12": sha12,
             "drive_path": item["drive_path"],
+            "include": item.get("include"),
             "title": item.get("title"),
             "kind": item.get("kind"),
             "job_root": str(job),
@@ -291,7 +401,7 @@ class Runner:
         if made.returncode != 0:
             say(f"{sha12}: no held view: {made.stderr.strip()[-300:]}")
             return None
-        remote = f"{self.drive}/held-pages/{sha12}"
+        remote = f"{self.held_remote}/{sha12}"
         sh("rclone", "sync", "--checkers", "8", "--drive-use-trash=false", str(view), remote)
         shutil.rmtree(view, ignore_errors=True)
         return remote
@@ -371,8 +481,10 @@ def main() -> None:
         command.add_argument("--mirror", required=True)
         command.add_argument("--drive-root", required=True)
     sub.choices["setup"].add_argument("--commit", required=True)
+    sub.choices["setup"].add_argument("--reader", choices=["none", "qwen4"], default="none")
     sub.choices["run"].add_argument("--shard", required=True)
     sub.choices["run"].add_argument("--run-id", required=True)
+    sub.choices["run"].add_argument("--namespace", default="")
     sub.choices["run"].add_argument("--config", default=str(Path(__file__).with_name("ladder.yml")))
     sub.choices["run"].add_argument(
         "--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1)

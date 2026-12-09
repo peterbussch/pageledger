@@ -42,6 +42,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from vm_runner import fetch_source
+
 HOME = Path.home()
 MIRROR = Path(os.environ.get("PL_MIRROR", HOME / "Archives/foundry-2026-12/pl-work"))
 STAGING = MIRROR.parent
@@ -147,11 +149,22 @@ def venv_for(commit12: str) -> Path:
     return venv
 
 
-def paused_jobs() -> list[dict]:
-    listed = rclone("lsf", "--dirs-only", f"{DRIVE_ROOT}/pageledger-jobs/", check=False)
+def paused_jobs(namespaces: list[str]) -> list[dict]:
+    found = []
+    for namespace in namespaces:
+        found += paused_in(
+            f"{DRIVE_ROOT}/{namespace}/pageledger-jobs"
+            if namespace
+            else f"{DRIVE_ROOT}/pageledger-jobs"
+        )
+    return found
+
+
+def paused_in(jobs_remote: str) -> list[dict]:
+    listed = rclone("lsf", "--dirs-only", f"{jobs_remote}/", check=False)
     found = []
     for name in listed.stdout.split():
-        remote = f"{DRIVE_ROOT}/pageledger-jobs/{name.rstrip('/')}"
+        remote = f"{jobs_remote}/{name.rstrip('/')}"
         stages = set(rclone("lsf", f"{remote}/stages/", check=False).stdout.split())
         if "ocr.done" not in stages or stages & {"image.done", "image.halted"}:
             continue
@@ -206,8 +219,7 @@ class ImageRung:
         venv = venv_for(volume["setup"]["commit"][:12])
         shutil.rmtree(job, ignore_errors=True)
         rclone("copy", "--checkers", "8", f"{remote}/job", str(job))
-        source.parent.mkdir(parents=True, exist_ok=True)
-        rclone("copyto", f"{DRIVE_ROOT.split(':')[0]}:{volume['drive_path']}", str(source))
+        fetch_source(DRIVE_ROOT, volume, source.parent)
         stop = threading.Event()
         syncer = threading.Thread(target=self.sync_while, args=(job, remote, stop), daemon=True)
         syncer.start()
@@ -255,7 +267,7 @@ class ImageRung:
                 check=False,
             )
 
-    def run(self, once: bool, limit: int | None) -> None:
+    def run(self, once: bool, limit: int | None, namespaces: list[str]) -> None:
         stop = threading.Event()
         gateway = threading.Thread(target=self.watch_gateway, args=(stop,), daemon=True)
         gateway.start()
@@ -264,7 +276,7 @@ class ImageRung:
             running: set[concurrent.futures.Future] = set()
             while True:
                 reason = "breaker tripped" if self.tripped.is_set() else stop_reason()
-                queue = [] if reason else paused_jobs()
+                queue = [] if reason else paused_jobs(namespaces)
                 busy = {f.volume_sha12 for f in running}  # type: ignore[attr-defined]
                 queue = [v for v in queue if v["sha12"] not in busy]
                 while queue and len(running) < slots(datetime.datetime.now()):
@@ -292,8 +304,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--once", action="store_true", help="stop when the queue is empty")
     parser.add_argument("--limit", type=int, help="start at most this many jobs")
+    parser.add_argument(
+        "--namespace", action="append", help="a variant's jobs (start.sh --namespace); repeatable"
+    )
     args = parser.parse_args()
-    ImageRung(omniroute_key()).run(args.once, args.limit)
+    ImageRung(omniroute_key()).run(args.once, args.limit, args.namespace or [""])
 
 
 if __name__ == "__main__":
