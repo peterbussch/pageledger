@@ -3,6 +3,17 @@
 Release changes follow the [artifact compatibility policy](docs/run-manifest-spec.md#compatibility-policy)
 and, from 1.0, [stability](docs/stability.md).
 
+## Unreleased
+
+### Added
+
+- An image stage accepts `max_image_pages: 0`, and a `local_image` stage
+  `max_local_image_pages: 0`, written out. The job reads every cheaper rung and
+  pauses before the stage's first call; `resume --raise-limit` in the same folder
+  continues it. A job can then be read with OCR on one machine and finished on
+  another that can reach the image reader. A missing limit is still refused. See
+  [one budget](docs/processing-spec.md#one-budget-for-the-job).
+
 ## 0.9.1 - 2026-11-15
 
 Fixes from the first days of 0.9.0 in use: a newcomer's first PDF, and four places

@@ -120,9 +120,11 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
             or (key != "max_cost_usd" and not isinstance(number, int))
         ):
             raise ValueError(f"processing.limits.{key} must be a nonnegative number")
-    if result["image"] is not None and normalized["max_image_pages"] < 1:
+    # A limit written out as 0 pauses the job before the stage's first call, so another
+    # machine can resume it with a raised limit; a missing limit is still refused.
+    if result["image"] is not None and "max_image_pages" not in limits:
         raise ValueError("An image stage requires a positive max_image_pages bound")
-    if local_image and normalized["max_local_image_pages"] < 1:
+    if local_image and "max_local_image_pages" not in limits:
         raise ValueError("A local_image stage requires a positive max_local_image_pages bound")
     result["limits"] = normalized
     links = value.get("links", {})

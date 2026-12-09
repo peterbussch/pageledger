@@ -1877,6 +1877,29 @@ def test_a_retry_stopped_by_the_image_budget_is_owed_after_a_raise(setup, monkey
     assert verify_job(setup[2])["status"] == "pass"
 
 
+def test_a_zero_image_budget_reads_the_cheaper_rungs_then_pauses_before_any_image_call(setup):
+    # One machine reads the literal rungs; another, which can reach the image reader,
+    # resumes the job in the same folder with a raised limit.
+    data = yaml.safe_load(setup[1].read_text())
+    data["processing"]["limits"]["max_image_pages"] = 0
+    setup[1].write_text(yaml.safe_dump(data))
+
+    assert launch(setup)["status"] == "paused_budget"
+    job = read_record(setup[2] / "job.json")
+    assert job["halt_reason"] == "budget:max_image_pages"
+    assert job["usage"]["image_calls"] == 0
+    assert [c for c in setup[3]["calls"] if c[0] == "image"] == []
+    assert ("local_ocr", 2) in setup[3]["calls"] and ("local_ocr", 3) in setup[3]["calls"]
+    assert verify_job(setup[2])["status"] == "pass"
+
+    assert resume_job(setup[2], raise_limits={"max_image_pages": 2})["status"] == "completed"
+    job = read_record(setup[2] / "job.json")
+    assert [c for c in setup[3]["calls"] if c[0] == "image"] == [("image", 2), ("image", 3)]
+    raised = [(h["limit"], h["previous"], h["value"]) for h in job["limits_history"]]
+    assert raised == [("max_image_pages", 0, 2)]
+    assert verify_job(setup[2])["status"] == "pass"
+
+
 def test_a_page_reviewed_during_the_pause_is_not_retried(setup, monkeypatch, tmp_path):
     data = yaml.safe_load(setup[1].read_text())
     data["processing"]["limits"]["max_image_pages"] = 1
