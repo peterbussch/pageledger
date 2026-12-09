@@ -188,6 +188,15 @@ READER_REVISION = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
 READER_VENV = Path("/content/vllm-venv")
 
 
+def kv_dtype() -> str:
+    """nvfp4 on Blackwell (compute capability 10 or 12), as the recipe's preset; fp8 before it."""
+    found = sh(
+        "nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", check=False, capture=True
+    )
+    major = found.stdout.strip().split(".")[0] if found.returncode == 0 else ""
+    return "nvfp4" if major.isdigit() and int(major) >= 10 else "fp8"
+
+
 def start_reader(log_dir: Path) -> None:
     """Serve Qwen4-35B-A3B (FP8) with vLLM on 127.0.0.1:8000 for ladder-gpu.yml.
 
@@ -234,7 +243,7 @@ def start_reader(log_dir: Path) -> None:
             "32768",
             "--disable-flashinfer-autotune",
             "--kv-cache-dtype",
-            "nvfp4",
+            kv_dtype(),
             "--attention-config.indexer_kv_dtype",
             "fp8",
             "--reasoning-parser",
