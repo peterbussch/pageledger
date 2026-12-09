@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import ast
+import io
+import json
 import re
 import sys
+from contextlib import redirect_stdout
 from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 from pageledger import review_html
+from pageledger.cli import main as cli_main
 from pageledger.processing import process
+from pageledger.reports import inspect_run
+from pageledger.runner import run as run_extraction
 
 try:
     import tomllib
@@ -221,6 +227,7 @@ def test_review_html_tokens_meet_wcag_aa_contrast() -> None:
         ("--ink", "--paper"),
         ("--muted", "--paper"),
         ("--accent", "--paper"),
+        ("--paper", "--accent"),
         ("problem", "--paper"),
         ("--ink", "--mark"),
         ("--ink", "--del"),
@@ -353,3 +360,59 @@ def test_review_html_accessibility_structure(
         and not attrs.get("aria-label")
     ]
     assert unlabeled == [], f"Every <select>/<textarea>/<input> must be labeled: {unlabeled}"
+
+
+def test_reports_record_uncertainty_for_missing_optional_artifacts(tmp_path: Path) -> None:
+    """inspect_run() records unknown cost and missing artifacts rather than silently fabricating data."""
+    source = tmp_path / "sample.txt"
+    source.write_text("Clean archival text.\n", encoding="utf-8")
+    config = tmp_path / "pageledger.yml"
+    config.write_text(
+        'schema_version: "0.1"\n'
+        "taxonomy:\n"
+        "  page_types:\n"
+        "    prose:\n"
+        "      default_action: transcribe_text\n"
+        "run:\n"
+        "  adapter: text\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run"
+    run_extraction(inputs=[source], config_path=config, out_dir=run_dir, dry_run=False)
+    (run_dir / "cost.json").unlink()
+    (run_dir / "audit.json").unlink()
+    report = inspect_run(run_dir)
+    assert report["cost_known"] is False
+    assert report["estimated_cost_usd"] is None
+    assert "cost.json" in report["artifacts_missing"]
+    assert "audit.json" in report["artifacts_missing"]
+
+
+def test_cli_inspect_and_verify_alias_json_parity(tmp_path: Path) -> None:
+    """Primary CLI commands and their 0.8 aliases emit identical --json payloads."""
+    source = tmp_path / "sample.txt"
+    source.write_text("Clean archival text.\f\ufffd\ufffd\ufffd\n", encoding="utf-8")
+    config = tmp_path / "pageledger.yml"
+    config.write_text(
+        'schema_version: "0.1"\n'
+        "taxonomy:\n"
+        "  page_types:\n"
+        "    prose:\n"
+        "      default_action: transcribe_text\n"
+        "run:\n"
+        "  adapter: text\n"
+        "  quarantine_if:\n"
+        "    - grade_below: C\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run"
+    run_extraction(inputs=[source], config_path=config, out_dir=run_dir, dry_run=False)
+
+    for primary, alias in (("inspect", "inspect-run"), ("verify", "verify-run")):
+        out_primary, out_alias = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_primary):
+            rc_primary = cli_main([primary, str(run_dir), "--json"])
+        with redirect_stdout(out_alias):
+            rc_alias = cli_main([alias, str(run_dir), "--json"])
+        assert rc_primary == rc_alias == 0
+        assert json.loads(out_primary.getvalue()) == json.loads(out_alias.getvalue())
