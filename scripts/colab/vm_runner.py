@@ -332,6 +332,7 @@ class Runner:
             "--checkers",
             "8",
             "--drive-use-trash=false",
+            "--create-empty-src-dirs",
             "--exclude",
             LOCK_FILE,
             str(job),
@@ -351,7 +352,17 @@ class Runner:
         shutil.rmtree(job, ignore_errors=True)
         restored = on_drive(f"{remote}/job/job.json")
         if restored:
-            sh("rclone", "copy", "--checkers", "8", f"{remote}/job", str(job))
+            # A rung that has read no page yet has an empty .checkpoint/pages/, which
+            # resume requires; rclone drops empty folders unless told to keep them.
+            sh(
+                "rclone",
+                "copy",
+                "--checkers",
+                "8",
+                "--create-empty-src-dirs",
+                f"{remote}/job",
+                str(job),
+            )
         stop = threading.Event()
         watcher = threading.Thread(target=self.watch, args=(job, sha12, stop), daemon=True)
         watcher.start()
@@ -410,6 +421,7 @@ class Runner:
                     "--checkers",
                     "4",
                     "--drive-use-trash=false",
+                    "--create-empty-src-dirs",
                     "--exclude",
                     LOCK_FILE,
                     str(job),
@@ -432,6 +444,11 @@ class Runner:
             "exit_code": result.returncode,
             "halt_reason": data.get("halt_reason"),
             "next_action": data.get("next_action"),
+            **(
+                {"error": data.get("error"), "stderr": result.stderr[-2000:]}
+                if result.returncode
+                else {}
+            ),
         }
 
     def held_view(self, job: Path, sha12: str) -> str | None:

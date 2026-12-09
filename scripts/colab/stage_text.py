@@ -58,7 +58,7 @@ def stage(sha12: str, namespace: str) -> dict:
     volume = json.loads(rclone("cat", f"{remote}/volume.json").stdout)
     work = MIRROR / "stage-scratch" / sha12
     shutil.rmtree(work, ignore_errors=True)
-    rclone("copy", "--checkers", "8", f"{remote}/job", str(work / "job"))
+    rclone("copy", "--checkers", "8", "--create-empty-src-dirs", f"{remote}/job", str(work / "job"))
     try:
         tool = venv_for(volume["setup"]["commit"][:12]) / "bin" / "pageledger"
         verified = subprocess.run(

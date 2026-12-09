@@ -219,7 +219,7 @@ class ImageRung:
         job, source = Path(volume["job_root"]), Path(volume["source_path"])
         venv = venv_for(volume["setup"]["commit"][:12])
         shutil.rmtree(job, ignore_errors=True)
-        rclone("copy", "--checkers", "8", f"{remote}/job", str(job))
+        rclone("copy", "--checkers", "8", "--create-empty-src-dirs", f"{remote}/job", str(job))
         fetch_source(DRIVE_ROOT, volume, source.parent)
         stop = threading.Event()
         syncer = threading.Thread(target=self.sync_while, args=(job, remote, stop), daemon=True)
@@ -237,7 +237,16 @@ class ImageRung:
         finally:
             stop.set()
             syncer.join()
-        rclone("sync", "--checkers", "8", "--exclude", ".resume.lock", str(job), f"{remote}/job")
+        rclone(
+            "sync",
+            "--checkers",
+            "8",
+            "--create-empty-src-dirs",
+            "--exclude",
+            ".resume.lock",
+            str(job),
+            f"{remote}/job",
+        )
         marker = "image.done" if result.get("status") == "completed" else "image.halted"
         record = {"sha12": sha12, "utc": time.time(), **result}
         note = MIRROR / f"{sha12}.{marker}"
@@ -261,6 +270,7 @@ class ImageRung:
                 "sync",
                 "--checkers",
                 "4",
+                "--create-empty-src-dirs",
                 "--exclude",
                 ".resume.lock",
                 str(job),
