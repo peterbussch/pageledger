@@ -72,8 +72,12 @@ def breaker_tripped(canaries: list[tuple[float, int | None]], now: float) -> boo
     timeout). The handoff's rule: a 503 or a quota error (402, 429) on three
     canaries in ten minutes.
     """
-    # TODO(human)
-    raise NotImplementedError
+    # A missing answer counts too: a gateway that does not answer cannot read pages.
+    # A sliding window, not a run of consecutive failures: one lucky canary between
+    # 503s does not mean the gateway has recovered.
+    failing = {402, 429, 503, None}
+    recent = [status for at, status in canaries if now - at <= 600]
+    return sum(status in failing for status in recent) >= 3
 
 
 def omniroute_key() -> str:

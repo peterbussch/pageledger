@@ -14,6 +14,14 @@ and, from 1.0, [stability](docs/stability.md).
   another that can reach the image reader. A missing limit is still refused. See
   [one budget](docs/processing-spec.md#one-budget-for-the-job).
 
+### Changed
+
+- A page the image reader declines (`MODEL_CONTENT_FILTERED`,
+  `MODEL_RECITATION`) is held as `provider_failure` and the job goes on to its
+  other pages; it used to halt the job. A hosted Gemini model ended 1 of 4 page
+  reads of a printed census form this way, which left the rest of the volume
+  unread. See [failed remote reads](docs/processing-spec.md#failed-remote-reads).
+
 ## 0.9.1 - 2026-11-15
 
 Fixes from the first days of 0.9.0 in use: a newcomer's first PDF, and four places

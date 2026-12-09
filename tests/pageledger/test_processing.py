@@ -1816,6 +1816,22 @@ def _failing_image(monkeypatch, fails):
     monkeypatch.setattr(StageAdapter, "extract", flaky)
 
 
+@pytest.mark.parametrize("code", ["MODEL_CONTENT_FILTERED", "MODEL_RECITATION"])
+def test_a_page_the_image_reader_refuses_is_held_and_the_job_goes_on(setup, monkeypatch, code):
+    # One refused page must not leave the rest of a volume unread; it is not asked again.
+    _failing_image(monkeypatch, {2: 1, "code": code})
+    assert launch(setup)["status"] == "completed"
+    pages = read_record(setup[2] / "job.json")["pages"]
+    images = {
+        page["page_number"]: [a["outcome"] for a in page["attempts"] if a["stage"] == "image"]
+        for page in pages
+    }
+    assert images == {1: [], 2: ["failed"], 3: ["completed"]}
+    assert pages[1]["disposition"] == "provider_failure"
+    assert pages[1]["next_action"] == "review"
+    assert verify_job(setup[2])["status"] == "pass"
+
+
 def test_a_timed_out_image_page_is_read_again_once(setup, monkeypatch):
     # The retry is one more image request; the pages after it in its batch are still read.
     _batched(setup, max_image_pages=7)
