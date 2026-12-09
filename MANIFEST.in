@@ -11,7 +11,6 @@ recursive-include examples *.py *.sh *.swift
 include scripts/check_release.py
 include scripts/check_distributions.py
 recursive-include schemas *.json
-recursive-include skills *.md
 
 # Local-only material that may exist in a development working tree.
 # Never let it into the sdist even when present on disk.
