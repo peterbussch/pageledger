@@ -27,7 +27,13 @@ from typing import Any, ClassVar
 
 import yaml
 
-from .adapters import ExtractionResult, _png_size, ocr_pdf_page_count, render_warnings
+from .adapters import (
+    ExtractionResult,
+    _find_pdftoppm,
+    _png_size,
+    ocr_pdf_page_count,
+    render_warnings,
+)
 from .layout import UNITS, grid_box
 
 
@@ -127,7 +133,7 @@ class RapidOCRAdapter:
 
     def preflight(self, sources: list[Path]) -> None:
         _ = sources
-        if shutil.which("pdftoppm") is None:
+        if _find_pdftoppm(shutil.which) is None:
             raise ValueError("pdftoppm is required; install Poppler")
         self._rapidocr_module()
 
@@ -150,9 +156,10 @@ class RapidOCRAdapter:
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="pageledger-rapidocr-") as tmp:
             prefix = Path(tmp) / "page"
+            pdftoppm = _find_pdftoppm(shutil.which) or "pdftoppm"
             subprocess.run(
                 [
-                    "pdftoppm",
+                    pdftoppm,
                     "-f",
                     str(page_number),
                     "-l",

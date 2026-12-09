@@ -1203,6 +1203,8 @@ def _other_kind(command: str, folder: Path) -> str | None:
 
 
 def _refuse_other_kind(folder: Path, command: str) -> None:
+    if command in _JOB_COMMANDS and not folder.exists():
+        raise ValueError(f"{folder} does not exist")
     message = _other_kind(command, folder)
     if message:
         raise ValueError(message)
@@ -1541,14 +1543,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
-    result = classify(
-        inputs=args.inputs,
-        config_path=args.config,
-        out_path=args.out,
-        from_run=args.from_run,
-        probe_adapter=args.adapter,
-        adapter_path=args.adapter_path,
-    )
+    with capture_pypdf_repairs():
+        result = classify(
+            inputs=args.inputs,
+            config_path=args.config,
+            out_path=args.out,
+            from_run=args.from_run,
+            probe_adapter=args.adapter,
+            adapter_path=args.adapter_path,
+        )
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     else:
@@ -1656,7 +1659,13 @@ def _cmd_job(args: argparse.Namespace) -> int:
         result = verify_job(args.job_dir)
     else:
         if not args.json_output:
-            print((args.job_dir / "report.md").read_text(encoding="utf-8"), end="")
+            report = args.job_dir / "report.md"
+            if sys.stdout.isatty():
+                # The report runs to hundreds of lines; a terminal shows where the job stands.
+                _print_job_summary(args.job_dir)
+                print(f"The full report: {shlex.quote(str(report))}")
+            else:
+                print(report.read_text(encoding="utf-8"), end="")
             return 0
         result = json.loads((args.job_dir / "document.json").read_text(encoding="utf-8"))
     if args.json_output:
@@ -2170,14 +2179,15 @@ def _cmd_rerun(args: argparse.Namespace) -> int:
     _refuse_other_kind(args.parent_dir, "rerun")
     cost_existed = (args.out / "cost.json").exists()
     try:
-        result = rerun(
-            parent_dir=args.parent_dir,
-            config_path=args.config,
-            out_dir=args.out,
-            dry_run=args.dry_run,
-            log_level=args.log_level,
-            adapter_path=args.adapter_path,
-        )
+        with capture_pypdf_repairs():
+            result = rerun(
+                parent_dir=args.parent_dir,
+                config_path=args.config,
+                out_dir=args.out,
+                dry_run=args.dry_run,
+                log_level=args.log_level,
+                adapter_path=args.adapter_path,
+            )
     except (RuntimeError, ValueError, OSError):
         if not args.json_output and not cost_existed:
             _print_persisted_budget_alerts(args.out)
@@ -2230,6 +2240,8 @@ _COMMON_LANGUAGES = ("eng", "rus", "ukr", "bel", "pol", "deu", "fra", "ita", "sp
 
 def _doctor_summary(report: dict, *, details: bool = True) -> list[str]:
     """What `process` can do on this machine, in the few lines a person acts on."""
+    from . import adapters
+
     packages, commands = report["optional_packages"], report["external_commands"]
     tesseract, pdftoppm = commands["tesseract"], commands["pdftoppm"]
     lines = ["What process can do on this machine:"]
@@ -2260,6 +2272,13 @@ def _doctor_summary(report: dict, *, details: bool = True) -> list[str]:
         lines.append(
             "  No OCR: Tesseract is not installed, so pages without their own text cannot be "
             f"read. {tesseract['install_hint']}"
+        )
+    path = pdftoppm.get("path")
+    problem = adapters._pdftoppm_problem(path) if pdftoppm["available"] and path else None
+    if problem:
+        lines.append(
+            f"  Scanned PDFs may not render right. pdftoppm at {path}: {problem}. "
+            + pdftoppm["install_hint"]
         )
     others = {
         "RapidOCR": packages["rapidocr"]["available"] and packages["onnxruntime"]["available"],
@@ -2302,6 +2321,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"Command {name}: {status}{version}")
             if not info["available"]:
                 print(f"  {info['explanation']} {info['install_hint']}")
+            elif info["explanation"] != "Command is available on PATH.":
+                print(f"  {info['explanation']}")
         ocr_langs = report["ocr_languages"]
         if ocr_langs["available"]:
             print(

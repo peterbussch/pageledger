@@ -673,7 +673,9 @@ pageledger inspect runs/run-001/ --csv > pages.csv
 Shows a job or a run, recognized as [verify](#verify) recognizes
 them. For a job, `inspect` displays `report.md`, which opens with the job's
 status, the pages that need a person and why, and the next command, then a table
-of the pages and the record of how each was read, or `document.json` with `--json`; `--csv` is for runs and is refused for a job (exit 1).
+of the pages and the record of how each was read. On a terminal it prints only
+that opening, as `process` does when it ends, and the report's path; piped or
+redirected, the whole report. With `--json` it prints `document.json`; `--csv` is for runs and is refused for a job (exit 1).
 
 For a run, it summarizes the run directory: status, page counts, warnings, failures,
 review-queue size, records normalized, grade distributions grouped by evidence

@@ -27,6 +27,8 @@ from pageledger.adapters import (
 
 # Child processes import this checkout's package, never another one's.
 CHECKOUT = str(Path(__file__).resolve().parents[2])
+# conftest stubs the probe for every test; this is the real one.
+PDFTOPPM_PROBE = adapters_module._pdftoppm_problem
 
 # =========================================================================
 # Adapter conformance helper — built-in adapters
@@ -1193,6 +1195,24 @@ def _fake_binaries_with_langs(monkeypatch, langs: list[str]):
     return calls
 
 
+def test_the_pdftoppm_probe_names_a_fontconfig_that_cannot_read_the_font_cache(
+    tmp_path: Path,
+) -> None:
+    def script(name: str, body: str) -> str:
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    draw = ': > "$9-1.png"\n'  # $9 is the output prefix the probe passes
+    warning = "echo 'Fontconfig warning: We will not regenerate the cache' >&2\n"
+    assert PDFTOPPM_PROBE(script("healthy", draw)) is None
+    assert "may render as boxes" in (PDFTOPPM_PROBE(script("stale-cache", warning + draw)) or "")
+    assert PDFTOPPM_PROBE(script("draws-nothing", "exit 0\n")) == "could not render a test PDF page"
+    # A path that is not a file is a test's mock, never probed.
+    assert PDFTOPPM_PROBE(str(tmp_path / "missing")) is None
+
+
 def test_pdf_ocr_rejects_missing_language_pack(tmp_path: Path, monkeypatch) -> None:
     _fake_binaries_with_langs(monkeypatch, ["eng", "osd"])
     adapter = PdfOcrAdapter(lang="rus")
@@ -1270,6 +1290,7 @@ def test_pdf_reader_summarizes_structural_repair_logs_and_keeps_other_warnings(
     assert "Ignoring wrong pointing object" not in stderr
     assert "A different pypdf warning" in stderr
     assert "could not fully decode 2 fonts without the fontTools package" in stderr
+    assert "pip install fonttools" in stderr
     assert "/Font" not in stderr
 
 
@@ -1695,13 +1716,21 @@ def test_unreadable_probe_keeps_requested_dpi(monkeypatch) -> None:
     )
 
 
-def _image_pdf(path: Path, *, width: int = 440, height: int = 700, pages: int = 1) -> Path:
+def _image_pdf(
+    path: Path,
+    *,
+    width: int = 440,
+    height: int = 700,
+    pages: int = 1,
+    page_width_pts: float = 18 * 72 / 25.4,
+    page_height_pts: float = 29 * 72 / 25.4,
+) -> Path:
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
     writer = PdfWriter()
     for _ in range(pages):
-        page = writer.add_blank_page(width=18 * 72 / 25.4, height=29 * 72 / 25.4)
+        page = writer.add_blank_page(width=page_width_pts, height=page_height_pts)
         image = DecodedStreamObject()
         image.set_data(b"\x00" * width * height)
         image.update(
@@ -1739,6 +1768,26 @@ def test_pdf_ocr_raises_render_dpi_to_embedded_image_resolution(
     dpi = render[render.index("-r") + 1]
     assert int(dpi) == 621
     assert "dpi=621 (requested 300, native image)" in result.model
+
+
+def test_normal_page_with_360_dpi_scan_keeps_requested_300_dpi(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("pypdf")
+    calls = _fake_binaries_with_langs(monkeypatch, ["eng"])
+    monkeypatch.setattr(adapters_module, "_probe_size_at_10dpi", lambda *args: (51, 84))
+    pdf = _image_pdf(
+        tmp_path / "book-360dpi.pdf",
+        width=1844,
+        height=3020,
+        page_width_pts=5.12 * 72,
+        page_height_pts=8.39 * 72,
+    )
+    result = PdfOcrAdapter(dpi=300).extract(
+        pdf, page_id="doc_0001_page_0001", page_number=1, action="transcribe_text"
+    )
+    render = [call for call in calls if Path(call[0]).name == "pdftoppm" and "-png" in call][-1]
+    assert render[render.index("-r") + 1] == "300"
+    assert result.model and "; dpi=300;" in result.model
+    assert "native image" not in result.model
 
 
 def test_a_sharp_logo_does_not_raise_the_render_dpi(tmp_path: Path, monkeypatch) -> None:

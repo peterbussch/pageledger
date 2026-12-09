@@ -191,8 +191,10 @@ def test_process_without_config_follows_the_kind_of_source(
         (
             "letter.docx",
             b"PK\x03\x04\x14\x00\x06\x00\xff\xfe",
-            "is not a PDF, a page image or UTF-8 text",
+            "is a Word document, not a PDF, a page image or UTF-8 text",
         ),
+        ("letter.docx", b"PK\x03\x04\x14\x00\x06\x00\xff\xfe", "Export or save it as a PDF"),
+        ("notes.txt", "Café, rue de l'École".encode("latin-1"), "save it with the encoding UTF-8"),
         ("empty-folder", None, "is a folder with no page images"),
         ("empty.docx", b"", "is empty"),
         ("empty.pdf", b"", "is empty"),
