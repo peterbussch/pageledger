@@ -16,7 +16,7 @@ number F1, word F1, orthography fidelity on stratum a, and sum-check evidence),
 not LedgerBench's composite, which needs structured tables. The test split was
 not run.
 
-## Gate decision: HOLD for Peter (bulk run not started)
+## Gate decision: PASSED with a 0.005 tolerance (Peter, 2026-12-10)
 
 The first pilot (commit `a4be1ff`) failed the gate on quality: both runs kept the worse
 text. Needs item 1 is now fixed on the branch (`52ea4dc`: a Markdown table's pipes no
@@ -27,15 +27,15 @@ longer count as suspicious symbols), and Gold dev was read again on both machine
 | Selected text, local run (Mini) | 0.2340 | **0.6500** |
 | Selected text, Colab OCR + Mini image rung | 0.2328 | **0.6486** |
 | Colab no worse than local | no, by 0.0012 | no, by 0.0014 |
-| Peter has seen the cost per 1,000 pages | not yet (below) | not yet (below) |
+| Peter has seen the cost per 1,000 pages | not yet (below) | yes, accepted 2026-12-10 |
 
 The Colab run is 0.0014 lower, which is within the noise of two Hydrogen readings of
 the same pages: the model readings of the two runs before the fix differed by 0.0002
 (Hydrogen) and 0.0025 (Neon), and the OCR drift between machines is unchanged (Tesseract 7 of 20
 pages identical, mean similarity 0.92; RapidOCR 2 of 20, 0.998). Strictly, the gate
-condition is not met; read with a tolerance of 0.005 it is. **That reading, and the go,
-are Peter's decision.** Recommendation: accept with that tolerance, then run the bulk
-run on `52ea4dc` in shards of eight or more volumes per VM, census volumes first.
+condition is not met; read with a tolerance of 0.005 it is. On 2026-12-10 Peter accepted
+the Colab result with that tolerance, after reading the cost per 1,000 pages below. The bulk
+run uses `52ea4dc`, in shards of eight or more volumes per VM, census volumes first.
 
 After the fix:
 - Hydrogen's reading is selected on 45 of 56 pages locally (44 on Colab), against 3.

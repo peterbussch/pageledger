@@ -9,6 +9,8 @@ rung on the Mac mini, with one job per volume and every reading in its record.
 | `start.sh SESSION RUN_ID SHARD` | Mac | provisions a high-RAM CPU session (or `--gpu`), uploads the gdrive rclone section, starts `vm_launch.sh` detached |
 | `vm_launch.sh`, `vm_runner.py` | VM | setup, then one shard: done markers, restore and resume, a sync every 5 minutes, held pages to `held-pages/`, `STOP`, `DONE.json` or `FAILED.json` |
 | `ladder.yml` | both | `local_text` → Tesseract `rus+orus` → RapidOCR → Hydrogen → Neon; the image stages have `max_image_pages: 0` |
+| `make_shards.py` | Mac | bulk shards from the holdings manifest: scans on Drive with a cleared licence, balanced by page count |
+| `wave.sh WAVE PARALLEL SHARD...` | Mac | starts and supervises a wave of shards, a few VMs at once, with the stop conditions; needs `PL_COMMIT` |
 | `image_rung.py` | Mac | resumes paused jobs with a raised image limit; 4 jobs by day (8 requests in flight), 1 from 02:15 to 04:45; canary breaker and stop conditions |
 
 ## Why one job can move between machines
