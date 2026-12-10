@@ -36,8 +36,18 @@ for shard in "${SHARDS[@]}"; do
   fi
   say "colab usage before $shard: $(perl -e 'alarm 120; exec @ARGV' "$HOME/.local/bin/colab" --auth adc usage 2>/dev/null | grep -E 'balance|rate' | tr '\n' ' ')"
   session="pl-$shard"; run="$WAVE-$shard"
-  if ! bash "$HERE/start.sh" "$session" "$run" "$shard" "$@" >>"$LOG" 2>&1; then
-    say "start.sh failed for $shard; see the log above"; continue
+  # start.sh is safe to repeat: it reuses the session and will not start a second launcher.
+  # A fresh VM sometimes drops the kernel connection on its first exec.
+  started=0
+  for attempt in 1 2 3; do
+    if bash "$HERE/start.sh" "$session" "$run" "$shard" "$@" >>"$LOG" 2>&1; then started=1; break; fi
+    say "start.sh failed for $shard (attempt $attempt)"; sleep 60
+  done
+  if (( ! started )); then
+    say "$shard did not start; stopping $session so it does not run unsupervised"
+    perl -e 'alarm 300; exec @ARGV' "$HOME/.local/bin/colab" --auth adc --config "$VAR/colab-$session.json" \
+      stop -s "$session" >>"$LOG" 2>&1 </dev/null || true
+    continue
   fi
   say "started $shard on $session (run $run)"
   ( bash "$HERE/supervise.sh" "$session" "$run" "$shard" "$@" >>"$LOG" 2>&1
