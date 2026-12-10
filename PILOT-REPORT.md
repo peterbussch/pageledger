@@ -16,20 +16,39 @@ number F1, word F1, orthography fidelity on stratum a, and sum-check evidence),
 not LedgerBench's composite, which needs structured tables. The test split was
 not run.
 
-## Gate decision: HOLD (bulk run not started)
+## Gate decision: HOLD for Peter (bulk run not started)
 
-| Gate condition | Result |
-|---|---|
-| Gold dev score on Colab no worse than the local run | **Not met, by 0.0012.** Selected text 0.2328 on Colab against 0.2340 local. The whole gap is Tesseract float drift between x86-64 and arm64 (see parity); the image readings score the same (0.6608 against 0.661). |
-| Peter has seen the cost per 1,000 pages | **Not yet**; the numbers are below. |
+The first pilot (commit `a4be1ff`) failed the gate on quality: both runs kept the worse
+text. Needs item 1 is now fixed on the branch (`52ea4dc`: a Markdown table's pipes no
+longer count as suspicious symbols), and Gold dev was read again on both machines.
 
-Recommendation: do not start the bulk run on this ladder. Both runs select the worse
-text on most pages (needs item 1): the selected text scores 0.23 while the Hydrogen
-reading of the same pages scores 0.66. Fix that first, rerun Gold dev locally and on
-Colab, then decide. Treat OCR parity as close agreement, not identity, and record the
-platform in the OCR identity (needs item 6).
+| Gate condition | Before the fix (`a4be1ff`) | After the fix (`52ea4dc`) |
+|---|---|---|
+| Selected text, local run (Mini) | 0.2340 | **0.6500** |
+| Selected text, Colab OCR + Mini image rung | 0.2328 | **0.6486** |
+| Colab no worse than local | no, by 0.0012 | no, by 0.0014 |
+| Peter has seen the cost per 1,000 pages | not yet (below) | not yet (below) |
 
-## Gold dev scores (56 pages, text-level score)
+The Colab run is 0.0014 lower, which is within the noise of two Hydrogen readings of
+the same pages: the model readings of the two runs before the fix differed by 0.0002
+(Hydrogen) and 0.0025 (Neon), and the OCR drift between machines is unchanged (Tesseract 7 of 20
+pages identical, mean similarity 0.92; RapidOCR 2 of 20, 0.998). Strictly, the gate
+condition is not met; read with a tolerance of 0.005 it is. **That reading, and the go,
+are Peter's decision.** Recommendation: accept with that tolerance, then run the bulk
+run on `52ea4dc` in shards of eight or more volumes per VM, census volumes first.
+
+After the fix:
+- Hydrogen's reading is selected on 45 of 56 pages locally (44 on Colab), against 3.
+  37 of 50 image readings carry no warning; one is still held for symbols.
+- Image calls fall from 90 to 52–53 for the 56 pages, because a page whose model
+  reading is clean no longer climbs to Neon (second opinion on 2–3 pages, not 40).
+- Every page is still left for a person: 41–42 for `unconfirmed_model_output` (no reader
+  of another model family confirms the reading; needs item 2), 7–8 numeric
+  disagreements, 6–8 coverage defects.
+- The three census volumes were read before the fix; their staged text keeps the OCR
+  on most pages. They should be read again on `52ea4dc` before promotion.
+
+## Gold dev scores before the fix (56 pages, text-level score)
 
 | Reading | Local (Mini) | Colab OCR + Mini image rung |
 |---|---|---|
@@ -103,7 +122,8 @@ they cost calls and tokens, not dollars.
 | Four volumes sharing one VM, 1959 volume (1.7 h, VM time split four ways; estimate) | 0.8 |
 | Whole pilot, all in: 6.43 CU spent (2,721.88 → 2,715.45) for 545 finished pages, including the failed runs, the restarts, the parity and smoke runs and about 3 CU on the failed G4 attempt | 11.8 (6.3 without the G4) |
 
-OmniRoute per 1,000 pages: 1,100 to 1,900 image calls and 10 to 22 million tokens
+After the fix, Gold dev needs 930–950 image calls and 5.6–5.7 million tokens per 1,000
+pages, against 1,607 calls and 10.5 million before. Before the fix, OmniRoute per 1,000 pages: 1,100 to 1,900 image calls and 10 to 22 million tokens
 (table above); the 1926 volume costs most because 89% of its pages went on to Neon.
 The Mini's image rung read 2.5 to 6.8 pages a minute per job. With four jobs at once
 it made about 600 image calls an hour; at 1,100 to 1,900 calls per 1,000 pages that is
