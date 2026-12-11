@@ -36,7 +36,7 @@ auth_error() { grep -Eiq 'invalid_grant|reauth|unauthenticated|(^|[^0-9])40[13](
 say "supervising $SESSION, run $RUN_ID, shard $SHARD, ping ${PING}s"
 FAILS=0
 OUT="$(mktemp)"
-trap 'rm -f "$OUT"' EXIT
+trap 'rm -f "$OUT" "$OUT.sessions"' EXIT
 while true; do
   if on_drive FAILED.json; then
     say "FAILED.json on Drive; stopping $SESSION"; colab stop -s "$SESSION" || true; exit 1
@@ -51,7 +51,10 @@ while true; do
     FAILS=$((FAILS + 1))
     say "ping failed ($FAILS): $(tail -1 "$OUT")"
     if auth_error "$OUT"; then say "Colab auth expired; re-authenticate and run again"; exit 78; fi
-    if (( FAILS >= 3 )) && ! colab sessions 2>/dev/null | grep -Fq "[$SESSION] "; then
+    # "Gone" needs an answer from Colab that omits the session: when the Mac itself is
+    # offline (DNS failed on 2026-12-10), `colab sessions` fails and proves nothing.
+    if (( FAILS >= 3 )) && colab sessions >"$OUT.sessions" 2>/dev/null \
+        && ! grep -Fq "[$SESSION] " "$OUT.sessions"; then
       say "$SESSION is gone; starting a fresh VM for the same run"
       colab stop -s "$SESSION" >/dev/null 2>&1 || true
       bash "$HERE/start.sh" "$SESSION" "$RUN_ID" "$SHARD" "$@" 2>&1 | tail -2 | tee -a "$LOG" || true

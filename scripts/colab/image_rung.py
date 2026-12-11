@@ -73,12 +73,14 @@ def breaker_tripped(canaries: list[tuple[float, int | None]], now: float) -> boo
     canaries holds one (unix time, HTTP status) pair per canary request, oldest
     first; the status is None when no HTTP answer came back (gateway down,
     timeout). The handoff's rule: a 503 or a quota error (402, 429) on three
-    canaries in ten minutes.
+    canaries in ten minutes. The campaign's stop rule adds 401 and 403: on
+    2026-12-10 the gateway refused the agy route with 401 for a whole wave, and
+    every image request of 29 jobs failed.
     """
     # A missing answer counts too: a gateway that does not answer cannot read pages.
     # A sliding window, not a run of consecutive failures: one lucky canary between
     # 503s does not mean the gateway has recovered.
-    failing = {402, 429, 503, None}
+    failing = {401, 402, 403, 429, 503, None}
     recent = [status for at, status in canaries if now - at <= 600]
     return sum(status in failing for status in recent) >= 3
 
@@ -201,6 +203,12 @@ class ImageRung:
                 say(f"breaker tripped: wrote {FLAG}")
             stop.wait(CANARY_SECONDS)
 
+    def gateway_ok(self) -> bool:
+        """Whether the newest canary was answered with 200; a job starts only then."""
+        if not self.canaries:
+            self.canaries.append((time.time(), canary(self.key)))
+        return self.canaries[-1][1] == 200
+
     def pageledger(self, venv: Path, *args: str) -> dict:
         done = subprocess.run(
             [str(venv / "bin/pageledger"), *args, "--json"],
@@ -248,6 +256,12 @@ class ImageRung:
             f"{remote}/job",
         )
         marker = "image.done" if result.get("status") == "completed" else "image.halted"
+        failed_only = self.image_read_nothing(job)
+        if marker == "image.done" and failed_only:
+            # PageLedger 0.9.1 holds a page whose request failed (an HTTP 401, say) as
+            # provider_failure and completes the job; that is not an image rung.
+            marker = "image.halted"
+            result = {**result, "halt_reason": f"no image request succeeded ({failed_only})"}
         record = {"sha12": sha12, "utc": time.time(), **result}
         note = MIRROR / f"{sha12}.{marker}"
         note.write_text(json.dumps(record, ensure_ascii=False) + "\n")
@@ -256,6 +270,16 @@ class ImageRung:
         shutil.rmtree(job, ignore_errors=True)
         shutil.rmtree(source.parent, ignore_errors=True)
         return record
+
+    @staticmethod
+    def image_read_nothing(job: Path) -> str | None:
+        """The HTTP statuses, when the job's image stage sent requests and none succeeded."""
+        pages = json.loads((job / "document.json").read_text())["pages"]
+        attempts = [a for p in pages for a in p["attempts"] if a["stage"] == "image"]
+        if not attempts or any(a["outcome"] == "completed" for a in attempts):
+            return None
+        statuses = sorted({str((a.get("failure") or {}).get("http_status")) for a in attempts})
+        return "HTTP " + ", ".join(statuses)
 
     @staticmethod
     def current_image_limit(job: Path) -> int:
@@ -298,6 +322,9 @@ class ImageRung:
                 queue = [] if reason else paused_jobs(namespaces)
                 busy = {f.volume_sha12 for f in running}  # type: ignore[attr-defined]
                 queue = [v for v in queue if v["sha12"] not in busy]
+                if queue and not self.gateway_ok():
+                    say(f"gateway answered {self.canaries[-1][1]}; no new job")
+                    queue = []
                 while queue and len(running) < slots(datetime.datetime.now()):
                     if limit is not None and started >= limit:
                         break
