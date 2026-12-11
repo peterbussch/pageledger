@@ -11,6 +11,12 @@ Colab: high-RAM CPU VM (8 vCPU), Tesseract, Leptonica and Poppler pinned to the
 Mini's builds from conda-forge. Every job ran Colab → Drive → Mini in the same
 folder path; each verifies.
 
+> **2026-12-11:** the image rung's reader no longer exists. Google suspended the
+> Antigravity account on 2026-12-10 for bulk use of its login through OmniRoute (this
+> pilot's Hydrogen and Neon calls were part of that volume), and Peter removed every
+> `agy/` route. The Gold dev scores below for the image stages cannot be reproduced
+> with the same reader; a new image reader must pass the gate again.
+
 Scores are the text-level LedgerBench score (`scripts/colab/ledgerbench_text_score.py`:
 number F1, word F1, orthography fidelity on stratum a, and sum-check evidence),
 not LedgerBench's composite, which needs structured tables. The test split was

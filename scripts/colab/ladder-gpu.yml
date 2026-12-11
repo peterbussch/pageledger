@@ -9,6 +9,9 @@
 # budget: a page that needs them pauses the job, and the Mac mini resumes it in
 # the same folder with `--raise-limit max_image_pages=N` (scripts/colab/image_rung.py).
 # Every path below is under the mirror root, which is the same on both machines.
+# The agy/* routes below were removed from OmniRoute on 2026-12-10, after Google
+# suspended the Antigravity account for bulk use of its login through a proxy. These
+# stages cannot run until another image reader is configured.
 schema_version: "0.1"
 processing:
   local_ocr:

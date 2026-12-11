@@ -10,6 +10,9 @@
 # output tokens (OmniRoute's cap) on reasoning for a dense 1897 table page and wrote
 # no text; the job halted with MODEL_OUTPUT_TRUNCATED. At low it read the same two
 # pages whole (pilot, 2026-12-09).
+# The agy/* routes below were removed from OmniRoute on 2026-12-10, after Google
+# suspended the Antigravity account for bulk use of its login through a proxy. These
+# stages cannot run until another image reader is configured.
 schema_version: "0.1"
 processing:
   local_ocr:

@@ -50,6 +50,9 @@ STAGING = MIRROR.parent
 DRIVE_ROOT = os.environ.get("PL_DRIVE_ROOT", "gdrive:Foundry-2026-12")
 OMNIROUTE = "http://127.0.0.1:20128/v1"
 CANARY_MODEL = "agy/gemini-4-hydrogen-medium"
+# OmniRoute has had no Antigravity connection since 2026-12-10 (Google suspended the
+# account for bulk use of its login through a proxy). Never send agy/* requests again.
+REMOVED_PREFIXES = ("agy/", "antigravity/")
 CANARY_SECONDS = 120
 SYNC_SECONDS = 300
 POLL_SECONDS = 300
@@ -358,6 +361,10 @@ def main() -> None:
         "--namespace", action="append", help="a variant's jobs (start.sh --namespace); repeatable"
     )
     args = parser.parse_args()
+    if CANARY_MODEL.startswith(REMOVED_PREFIXES):
+        raise SystemExit(
+            f"{CANARY_MODEL} was removed from OmniRoute on 2026-12-10; configure another image reader"
+        )
     ImageRung(omniroute_key()).run(args.once, args.limit, args.namespace or [""])
 
 

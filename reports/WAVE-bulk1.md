@@ -22,10 +22,13 @@ rule 1 (sustained HTTP 401).** No text was staged or promoted.
 ## What happened
 
 1. The `agy/` provider was refusing requests on OmniRoute for the whole wave: the first
-   image request (12:58 UTC) and the last (20:26 UTC) both got 401. The route worked for
-   the Gold dev runs on 2026-12-09. The model list no longer has `agy/gemini-4-hydrogen-medium`,
-   and requests to it return 401. Other providers' Hydrogen routes (`cu/`, `cursor/`)
-   are listed; the campaign config names `agy/` only, and changing the route is Peter's.
+   image request (12:58 UTC) and the last (20:26 UTC) both got 401. Cause, found on
+   2026-12-11: Google had suspended the Antigravity account at about 02:00 UTC on
+   2026-12-10 for using its login through a proxy, after 2,534 Antigravity calls on
+   2026-12-09, many of them this lane's Gold dev and pilot image readings and the swarm's
+   Hydrogen workers. Peter's appeal was granted that evening and he removed every
+   Antigravity connection from OmniRoute. The `agy/` routes will not come back, so this
+   wave cannot be rerun as configured; it needs another image reader.
 2. PageLedger 0.9.1 treats an HTTP 401 like any other failed request: one retry, then the
    page is held as `provider_failure` and the job goes on and completes. So each job
    "completed" with no image reading, and `resume` will not read those pages again
