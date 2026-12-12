@@ -70,11 +70,13 @@ often declare page sizes that have little to do with the paper.
   `max_render_pixels` or split the page.
 - **Too small.** An 1872 volume declares 18 by 29 mm pages holding scans about
   440 pixels wide. At 300 DPI such a page renders about 217 pixels wide, half
-  the scan's own resolution. When pypdf is installed, `pdf_ocr` reads the pixel
-  size of each page's embedded images, without decoding them, and renders at
-  the largest image's own resolution instead, up to 1200 DPI. The `model`
+  the scan's own resolution. When pypdf is installed and a page's declared long
+  side is under 4 inches (1,200 pixels at 300 DPI), `pdf_ocr` reads the pixel
+  size of its embedded images, without decoding them, and renders at the
+  largest image's own resolution instead, up to 1200 DPI. The `model`
   string records the reason, for example `dpi=621 (requested 300, native image)`.
-  The pixel cap still applies afterwards.
+  The pixel cap still applies afterwards. Pages already declared at normal paper
+  sizes keep the requested DPI even when their embedded scans are 360 or 600 DPI.
 
 Born-digital pages, pages without images, and installations without pypdf keep
 the requested DPI.

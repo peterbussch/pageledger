@@ -1078,7 +1078,16 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         if result is not None:
             _retain_contested(root, page, result, materialize, contested_before[page["page_id"]])
     attempts = [attempt for page in pages.values() for attempt in page["attempts"]]
-    paid = [a for a in attempts if a["stage"] in {"image", "second_opinion"}]
+    paid = [
+        a
+        for a in attempts
+        if a["stage"] in {"image", "second_opinion"}
+        and not (
+            a["outcome"] == "failed"
+            and (a.get("failure") or {}).get("code") == "MODEL_AUTH"
+            and _nothing_read(a)
+        )
+    ]
     token_values = [a["usage"].get("tokens") for a in attempts]
     cost_values = [a["usage"].get("cost_usd") for a in attempts]
     paid_costs = [a["usage"].get("cost_usd") for a in paid]
@@ -1156,6 +1165,12 @@ CONCURRENT_STAGES = ("image", "second_opinion")
 # A remote reader's failure that a second request may not repeat. Each page gets one retry.
 TRANSIENT_FAILURES = frozenset(
     {"MODEL_TIMEOUT", "MODEL_HTTP_ERROR", "MODEL_NETWORK_ERROR", "MODEL_UNAVAILABLE"}
+)
+# A reader that declines a page, or runs past max_tokens on it: asking again with the same
+# settings buys the same answer, or the same toss of a coin. The page is held and the job
+# goes on, so one such page does not leave the rest of a document unread.
+NOT_ASKED_AGAIN = frozenset(
+    {"MODEL_CONTENT_FILTERED", "MODEL_RECITATION", "MODEL_OUTPUT_TRUNCATED"}
 )
 
 
@@ -1592,8 +1607,11 @@ def _failure_action(job: dict, root: Path, stage: dict) -> str:
         # An image page that fails transiently twice is held the same way, and so
         # is a page read in tiles that stopped after some tiles were paid for:
         # reading it again would buy those tiles again.
+        refused = all(
+            (attempt.get("failure") or {}).get("code") in NOT_ASKED_AGAIN for attempt in failures
+        )
         if stage["stage"] in {"second_opinion", "local_image"} or (
-            stage["stage"] == "image" and transient and (unread or "tiles" in stage)
+            stage["stage"] == "image" and (refused or (transient and (unread or "tiles" in stage)))
         ):
             return "continue"
     return "retry_local"
@@ -1715,6 +1733,11 @@ def _execute_stages(
     if stuck:
         stage, error, action = stuck[0]
         halt(stage, error)
+        if _is_resumable_auth_stage(job, stage):
+            job["next_action"] = (
+                "Fix the image reader's credential or route, then run: pageledger resume JOB_DIR"
+            )
+            return False
         if action == "retry_local" and len(failed) == 1:
             return _retry_local(job, root, stage, adapter_path)
         return False
@@ -1750,6 +1773,44 @@ def _retry(
         for stage in stages
     )
     return _execute_stages(job, root, planned, adapter_path, concurrent)
+
+
+def _is_resumable_auth_stage(job: dict, stage: dict) -> bool:
+    """An image stage whose only recorded failure was an unread MODEL_AUTH refusal."""
+    if stage["stage"] != "image":
+        return False
+    attempts = [
+        attempt
+        for page in job["pages"]
+        for attempt in page["attempts"]
+        if attempt["run_path"] == stage["run_path"]
+    ]
+    return bool(attempts) and all(
+        attempt["outcome"] == "failed"
+        and (attempt.get("failure") or {}).get("code") == "MODEL_AUTH"
+        and _nothing_read(attempt)
+        for attempt in attempts
+    )
+
+
+def _halted_auth_stages(job: dict) -> list[dict]:
+    """Latest halted MODEL_AUTH image stages with nothing read, eligible to retry on resume."""
+    reviewed = {page["page_number"] for page in job["pages"] if page.get("review")}
+    stages = job["stages"]
+    result: list[dict] = []
+    for index, stage in enumerate(stages):
+        if stage["status"] != "halted" or not _is_resumable_auth_stage(job, stage):
+            continue
+        if reviewed.intersection(stage["pages"]):
+            continue
+        key = (stage["stage"], tuple(stage["pages"]))
+        has_later = any(
+            (other["stage"], tuple(other["pages"])) == key and other["status"] != "not_started"
+            for other in stages[index + 1 :]
+        )
+        if not has_later:
+            result.append(stage)
+    return result
 
 
 def _owed_retries(job: dict, root: Path) -> list[dict]:
@@ -1939,6 +2000,12 @@ def _resume_job(
                 job.update(status="processing", halt_reason=None)
                 return _continue(job, root, adapter_path)
             stopped = [stage for stage in job["stages"] if stage["status"] == "halted"]
+            auth = _halted_auth_stages(job)
+            if auth:
+                concurrent = _batching(job, auth[0]["stage"])[1]
+                if not _retry(job, root, auth, adapter_path, concurrent):
+                    return _publish(job, root)
+                return _continue(job, root, adapter_path)
             if stopped and _retry_local(job, root, stopped[-1], adapter_path):
                 return _continue(job, root, adapter_path)
         if job["status"] != "processing":

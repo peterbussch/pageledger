@@ -3,14 +3,46 @@
 Release changes follow the [artifact compatibility policy](docs/run-manifest-spec.md#compatibility-policy)
 and, from 1.0, [stability](docs/stability.md).
 
-## 0.9.1 - 2026-11-15
+## 0.9.1 - 2026-12-11
 
-Fixes from the first days of 0.9.0 in use: a newcomer's first PDF, and four places
-where the screen or an export said something other than what happened. Artifacts
-and rule sets are unchanged; jobs and runs written by 0.9.0 verify as before.
+Fixes from the first days of 0.9.0 in use and the initial Foundry census pilot:
+a newcomer's first PDF, four places where the screen or an export said something
+other than what happened, remote auth/refusal/truncation handling, Markdown
+table hold checks, and clean RapidOCR shutdown. Artifacts keep
+`schema_version: "0.1"`; every change to them is an addition, and jobs and runs
+written by 0.9.0 verify as before.
+
+### Added
+
+- An image stage accepts `max_image_pages: 0`, and a `local_image` stage
+  `max_local_image_pages: 0`, written out. The job reads every cheaper rung and
+  pauses before the stage's first call; `resume --raise-limit` in the same folder
+  continues it. A job can then be read with OCR on one machine and finished on
+  another that can reach the image reader. A missing limit is still refused. See
+  [one budget](docs/processing-spec.md#one-budget-for-the-job).
+- `MODEL_AUTH` adapter failure code for HTTP 401 and 403 responses from the
+  built-in `vision` adapter. An authentication refusal on the `image` stage now
+  halts the job (like `MODEL_QUOTA`) instead of retrying every page and
+  completing the job with `provider_failure` holds, so `resume` reads the
+  remaining pages once credentials work.
 
 ### Fixed
 
+- `RapidOCRAdapter` now releases cached ONNX Runtime sessions via `close()` and
+  an `atexit` handler before interpreter C++ teardown, avoiding `PosixEnv`
+  `recursive_mutex lock failed` aborts (exit 134) at process exit.
+- `inspect` on a terminal prints where the job stands and the report's path
+  instead of dumping the whole report; `review`, `export`, and `adjudicate` on a
+  missing job folder now report a single-line error.
+- Word files and non-UTF-8 text files are refused up front with the step that
+  fixes them; `pypdf` notices include the command to install `fontTools`, and
+  `classify`/`rerun` roll them up as `process` does.
+- Scans declared at normal paper size are read at the requested DPI even when
+  their native scan is 360 or 600 DPI; broken `pdftoppm` binaries that blank
+  non-embedded fonts are skipped and reported by `doctor`.
+- Review sheets and TEI exports no longer describe a page with OCR text as
+  possibly blank, and books in modern Soviet spelling no longer suggest the
+  pre-1918 `orus` model for spurious historical letters.
 - `process` on a PDF with a plain `pip install pageledger` (no `[pdf]` extra)
   halted with "Obtain a valid source container and start a new job", and `resume`
   repeated it. It is now refused before the job exists: "This install of
@@ -36,6 +68,19 @@ and rule sets are unchanged; jobs and runs written by 0.9.0 verify as before.
 
 ### Changed
 
+- A page the image reader declines (`MODEL_CONTENT_FILTERED`,
+  `MODEL_RECITATION`) or cuts off at `max_tokens` (`MODEL_OUTPUT_TRUNCATED`)
+  is held as `provider_failure` and the job goes on to its other pages; it used
+  to halt the job. A hosted Gemini model ended 1 of 4 page reads of a printed
+  census form with a refusal, and ran past its output limit on 1 of 16 dense
+  1897 table pages, a page it had read whole in another job. Either left the
+  rest of the volume unread. See
+  [failed remote reads](docs/processing-spec.md#failed-remote-reads).
+- `suspicious_symbol_density` no longer counts the cell pipes of a Markdown
+  table. A vision model writes a table that way, so its reading was held as
+  damaged and the job selected the OCR instead: on LedgerBench Gold dev this
+  was the only hold on 44 of 56 model readings, whose text scored 0.66 against
+  0.23 for the text selected. Readings already recorded keep their warnings.
 - [Stability](docs/stability.md) says plainly that it is a draft until 1.0 is
   released: what real use of 0.9 shows may still change the list. A job or run
   written by a released version stays readable and verifiable either way.

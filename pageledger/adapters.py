@@ -8,6 +8,7 @@ import importlib.metadata
 import importlib.util
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -52,6 +53,7 @@ class ExtractionResult:
 
 ADAPTER_FAILURE_CODES = frozenset(
     {
+        "MODEL_AUTH",
         "MODEL_TIMEOUT",
         "MODEL_HTTP_ERROR",
         "MODEL_QUOTA",
@@ -319,6 +321,11 @@ _OCR_TIMEOUT_SECONDS = 300
 _PROBE_DPI = 10
 # Scans rarely exceed this resolution; a higher estimate means odd page metadata.
 _MAX_NATIVE_DPI = 1200
+# A declared page whose long side is at least this many inches already renders at
+# 1,200+ pixels at 300 DPI; raising it to a 360–600 DPI scan's native resolution
+# makes Tesseract drop table rows or whole pages (D26 p283, p440). Only pages
+# declared far smaller than paper (such as 18 x 29 mm scans) are raised.
+_UNDERSIZED_PAGE_INCHES = 4.0
 _MIN_RENDER_DPI = 72
 _DEFAULT_MAX_RENDER_PIXELS = 60_000_000
 
@@ -752,6 +759,8 @@ def _native_image_dpi(source: Path, page_number: int, requested_dpi: int, cache:
 
     image = carrier_page(source, page_number)
     if image is not None:
+        if max(image.points) / 72 >= _UNDERSIZED_PAGE_INCHES:
+            return requested_dpi
         return max(requested_dpi, min(round(max(image.ppi)), _MAX_NATIVE_DPI))
     if importlib.util.find_spec("pypdf") is None:
         return requested_dpi
@@ -816,7 +825,7 @@ def _pdf_scans(path: str, identity: tuple[int, ...]) -> tuple[tuple[int, int, fl
 
 
 def _page_scan(page: Any) -> tuple[int, int, float] | None:
-    width, height = float(page.cropbox.width), float(page.cropbox.height)
+    width, height = abs(float(page.cropbox.width)), abs(float(page.cropbox.height))
     resources = page["/Resources"] if "/Resources" in page else {}
     xobjects = resources["/XObject"] if "/XObject" in resources else {}
     sizes = [
@@ -870,10 +879,12 @@ def _page_image_ppis(source: Path) -> tuple[float, ...]:
 
 
 def _largest_image_ppi(page: Any) -> float:
-    """Only an image with the page's proportions can be its scan; a logo or figure,
-    however sharp, must not raise the render DPI of a born-digital page."""
-    width = float(page.mediabox.width) / 72
-    height = float(page.mediabox.height) / 72
+    """Only an image with the page's proportions can be its scan, and only a page
+    declared far smaller than paper is raised above the requested DPI."""
+    width = abs(float(page.mediabox.width)) / 72
+    height = abs(float(page.mediabox.height)) / 72
+    if max(width, height) >= _UNDERSIZED_PAGE_INCHES:
+        return 0.0
     resources = page["/Resources"] if "/Resources" in page else {}
     xobjects = resources["/XObject"] if "/XObject" in resources else {}
     ppi = 0.0
@@ -921,8 +932,73 @@ def _read_once(cache: dict, source: Path, read: Callable[[Path], Any]) -> Any:
     return value
 
 
+_FONT_PROBE_PDF = (
+    b"%PDF-1.4\n"
+    b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+    b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+    b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] "
+    b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+    b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+    b"5 0 obj << /Length 31 >> stream\nBT /F1 12 Tf 10 20 Td (A) Tj ET\nendstream endobj\n"
+    b"trailer << /Root 1 0 R >>\n"
+)
+
+
+@lru_cache(maxsize=8)
+def _pdftoppm_problem(path: str) -> str | None:
+    """Why a real pdftoppm binary on disk cannot safely render PDFs, or None when healthy.
+
+    A conda/micromamba pdftoppm linked against an older libfontconfig prints a
+    Fontconfig cache version warning and draws unembedded PDF text as boxes (C16).
+    Mocked paths that do not exist as files on disk are left alone for unit tests.
+    """
+    if not Path(path).is_file():
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="pageledger-poppler-probe-") as tmp:
+            pdf = Path(tmp) / "probe.pdf"
+            prefix = Path(tmp) / "page"
+            pdf.write_bytes(_FONT_PROBE_PDF)
+            proc = subprocess.run(
+                [path, "-f", "1", "-l", "1", "-r", "36", "-png", str(pdf), str(prefix)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            rendered = any(Path(tmp).glob("page-*.png"))
+    except (OSError, subprocess.TimeoutExpired):
+        return "could not run"
+    if proc.returncode != 0 or not rendered:
+        return "could not render a test PDF page"
+    stderr = proc.stderr or ""
+    if "Fontconfig warning" in stderr or "Fontconfig error" in stderr:
+        return (
+            "its Fontconfig library cannot read the system font cache, so PDFs that rely "
+            "on system fonts may render as boxes"
+        )
+    return None
+
+
+def _find_pdftoppm(which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """The first working pdftoppm on PATH, falling back past a broken wrapper when another works."""
+    first = which("pdftoppm")
+    if first is None or _pdftoppm_problem(first) is None:
+        return first
+    seen = {first}
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = str(Path(directory) / "pdftoppm")
+        if candidate in seen or not os.access(candidate, os.X_OK) or not Path(candidate).is_file():
+            continue
+        seen.add(candidate)
+        if _pdftoppm_problem(candidate) is None:
+            return candidate
+    return first
+
+
 def _require_binary(name: str) -> str:
-    path = shutil.which(name)
+    path = _find_pdftoppm(shutil.which) if name == "pdftoppm" else shutil.which(name)
     if path is None:
         package = _BINARY_PACKAGES.get(name, name)
         raise PageLedgerDiagnostic(
@@ -984,7 +1060,7 @@ def _pypdf_model_string() -> str:
 @lru_cache(maxsize=1)
 def _pdftoppm_model_string() -> str:
     """Return the Poppler renderer identity without making extraction depend on it."""
-    path = shutil.which("pdftoppm")
+    path = _find_pdftoppm(shutil.which)
     if path is None:
         return "pdftoppm"
     try:
@@ -1061,7 +1137,12 @@ _PDF_READ_ERRORS = (
     RecursionError,
 )
 
-_PYPDF_REPAIR_NOTICES = ("Ignoring wrong pointing object", "Xref table not zero-indexed")
+_PYPDF_REPAIR_NOTICES = (
+    "Ignoring wrong pointing object",
+    "Xref table not zero-indexed",
+    "Multiple definitions in dictionary",
+    "Negative startxref pointer",
+)
 
 
 @contextmanager
@@ -1097,11 +1178,13 @@ def capture_pypdf_repairs() -> Iterator[None]:
         logger.removeHandler(handler)
         logger.propagate = propagate
         if repaired:
-            print(f"pypdf repaired {repaired} objects while reading PDF files.", file=sys.stderr)
+            objects = "object" if repaired == 1 else "objects"
+            print(f"pypdf repaired {repaired} {objects} while reading PDF files.", file=sys.stderr)
         if fonts:
+            noun = "font" if fonts == 1 else "fonts"
             print(
-                f"pypdf could not fully decode {fonts} fonts without the fontTools package; "
-                "their text may read differently.",
+                f"pypdf could not fully decode {fonts} {noun} without the fontTools package; "
+                "their text may read differently. Install it with: pip install fonttools",
                 file=sys.stderr,
             )
 

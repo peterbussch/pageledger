@@ -92,7 +92,8 @@ custom adapters that use the same failure codes.
 | Code | Likely cause | What to do |
 |---|---|---|
 | `MODEL_NETWORK_ERROR` | Nothing answers at `base_url`. | Start the server, or correct its host and port; `curl {base_url}/models` should answer. |
-| `MODEL_HTTP_ERROR` | The server answered with an error, shown as its HTTP status: often a `base_url` without its `/v1`, a model name the server does not know, or a rejected key (401, 403). | Compare `base_url` and `model` with the names `{base_url}/models` lists, and check the key. |
+| `MODEL_AUTH` | The endpoint refused the credential (HTTP 401 or 403). | Fix or refresh the credential or route, then run `pageledger resume JOB_DIR` so the unread pages are read once authentication works. |
+| `MODEL_HTTP_ERROR` | The server answered with another HTTP error, shown as its HTTP status: often a `base_url` without its `/v1` or a model name the server does not know. | Compare `base_url` and `model` with the names `{base_url}/models` lists. |
 | `MODEL_UNAVAILABLE` | The variable that `env_key` names is not set. | Set it in the shell that runs PageLedger. |
 | `MODEL_QUOTA` | A rate limit or an exhausted quota (HTTP 402 or 429). | Wait, or use another route. A job with `processing.batch` sends up to `concurrent` image pages at once: lower `concurrent` if the provider limits requests per minute. Otherwise PageLedger sends one page at a time. |
 | `MODEL_TIMEOUT` | No answer within `timeout_seconds`. | A local model can need longer on a large page: raise `timeout_seconds`, up to 600, or lower `max_image_side`. |

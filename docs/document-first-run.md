@@ -35,10 +35,12 @@ Why they need a person:
   3 pages: the text file has very little text.
 ```
 
-`inspect` prints the job's report, `report.md`: where each page stands, which
+`inspect` shows the job's report, `report.md`: where each page stands, which
 reading was selected, and then, for the record, the hashes and settings behind
 every reading. The cost is shown as unknown, not zero, because the text reader
-reports no charge.
+reports no charge. On a terminal `inspect` prints the summary `process` printed
+and the report's path; piped, as in `pageledger inspect jobs/complete | less`,
+it prints the whole report.
 
 `verify` checks the record: the source's fingerprint (its SHA-256 hash), every
 saved reading, the selected text and the report.

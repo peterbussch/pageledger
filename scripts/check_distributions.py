@@ -32,6 +32,8 @@ REQUIRED_SDIST_FILES = (
 # there must not let the material through here. Also repository-only tooling.
 LOCAL_ONLY = (
     "_session_research.md",
+    "PILOT-REPORT.md",
+    "PAGELEDGER-NEEDS.md",
     "docs/autoresearch.md",
     "prompts",
     "assets",
@@ -43,9 +45,11 @@ LOCAL_ONLY = (
     ".superpowers",
     ".stress",
     ".hermes",
+    "reports",
     "runs",
     ".venv",
     "tests",
+    "scripts/colab",
     "scripts/pageledger_bench",
     "scripts/corpus",
     "scripts/stress_pdf_ocr.py",

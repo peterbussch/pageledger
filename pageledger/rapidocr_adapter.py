@@ -10,14 +10,18 @@ first use.
 
 from __future__ import annotations
 
+import atexit
+import gc
 import hashlib
 import importlib
 import importlib.metadata
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
@@ -27,8 +31,63 @@ from typing import Any, ClassVar
 
 import yaml
 
-from .adapters import ExtractionResult, _png_size, ocr_pdf_page_count, render_warnings
+from .adapters import (
+    ExtractionResult,
+    _find_pdftoppm,
+    _png_size,
+    ocr_pdf_page_count,
+    render_warnings,
+)
 from .layout import UNITS, grid_box
+
+_LIVE_ADAPTERS_LOCK = threading.Lock()
+_LIVE_ADAPTERS: dict[int, weakref.ReferenceType[RapidOCRAdapter]] = {}
+
+
+def _clear_engine_sessions(engine: Any) -> None:
+    """Drop nested ONNX Runtime sessions before C++ static PosixEnv teardown."""
+    seen: set[int] = set()
+    stack: list[Any] = [engine]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        obj_dict = getattr(obj, "__dict__", None)
+        if not isinstance(obj_dict, dict):
+            continue
+        for key, value in list(obj_dict.items()):
+            if key in {"session", "infer", "text_det", "text_cls", "text_rec"} or (
+                getattr(value, "__dict__", None) is not None
+                and "onnx" in (type(value).__module__ or "")
+            ):
+                stack.append(value)
+                obj_dict[key] = None
+        obj_dict.clear()
+
+
+def _release_engines() -> None:
+    """Release live RapidOCR engines at interpreter shutdown before PosixEnv destroys its mutex."""
+    with _LIVE_ADAPTERS_LOCK:
+        live = list(_LIVE_ADAPTERS.values())
+        _LIVE_ADAPTERS.clear()
+    released = False
+    try:
+        for ref in live:
+            adapter = ref()
+            if adapter is None:
+                continue
+            released = True
+            try:
+                adapter.close()
+            except Exception:
+                pass
+    finally:
+        if released:
+            gc.collect()
+
+
+atexit.register(_release_engines)
 
 
 @dataclass(frozen=True)
@@ -89,7 +148,29 @@ class RapidOCRAdapter:
         }
         if self.det_model_dir is not None:
             params["Det.model_path"] = str(Path(self.det_model_dir).expanduser() / "inference.onnx")
-        return rapidocr.RapidOCR(params=params)
+        engine = rapidocr.RapidOCR(params=params)
+        key = id(self)
+
+        def _drop_ref(_ref: weakref.ReferenceType[RapidOCRAdapter], key: int = key) -> None:
+            with _LIVE_ADAPTERS_LOCK:
+                _LIVE_ADAPTERS.pop(key, None)
+
+        with _LIVE_ADAPTERS_LOCK:
+            _LIVE_ADAPTERS[key] = weakref.ref(self, _drop_ref)
+        return engine
+
+    def close(self) -> None:
+        """Release cached ONNX Runtime sessions and any temporary key directory."""
+        with _LIVE_ADAPTERS_LOCK:
+            _LIVE_ADAPTERS.pop(id(self), None)
+        engine = self.__dict__.pop("_engine", None)
+        if engine is not None:
+            _clear_engine_sessions(engine)
+        self.__dict__.pop("_recognizer_keys_path", None)
+        self.__dict__.pop("_recognizer_keys_sha256", None)
+        keys_dir = self.__dict__.pop("_keys_directory", None)
+        if keys_dir is not None:
+            keys_dir.cleanup()
 
     @cached_property
     def _recognizer_sha256(self) -> str:
@@ -127,7 +208,7 @@ class RapidOCRAdapter:
 
     def preflight(self, sources: list[Path]) -> None:
         _ = sources
-        if shutil.which("pdftoppm") is None:
+        if _find_pdftoppm(shutil.which) is None:
             raise ValueError("pdftoppm is required; install Poppler")
         self._rapidocr_module()
 
@@ -150,9 +231,10 @@ class RapidOCRAdapter:
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="pageledger-rapidocr-") as tmp:
             prefix = Path(tmp) / "page"
+            pdftoppm = _find_pdftoppm(shutil.which) or "pdftoppm"
             subprocess.run(
                 [
-                    "pdftoppm",
+                    pdftoppm,
                     "-f",
                     str(page_number),
                     "-l",

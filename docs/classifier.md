@@ -166,7 +166,7 @@ not currently used by the built-in cascade.
 | `word_count` | Count of Unicode letter tokens; currently the same token count as `alpha_token_count`. |
 | `replacement_character_count` | Unicode replacement characters (`U+FFFD`). |
 | `control_character_count` | Control characters other than newline, carriage return, tab, and form feed. |
-| `suspicious_symbol_count` | Characters matched by the quality module's conservative symbol test. |
+| `suspicious_symbol_count` | Characters matched by the quality module's conservative symbol test, not counting the cell pipes of a Markdown table. |
 | `suspicious_symbol_ratio` | Suspicious symbols divided by `character_count`. |
 | `alpha_token_count` | Unicode letter-token count, with combining marks kept with their base token. |
 | `mean_token_length` | Mean Unicode letter-token length, or null when there are no letter tokens. |

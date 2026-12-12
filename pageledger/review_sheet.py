@@ -17,12 +17,14 @@ from .document_report import (
     _engines,
     edition_published,
     empty_reading,
+    hold_in_words,
     reader_name,
     relative_path,
+    shown_holds,
 )
 from .image_source import page_target
 from .runner import _utc_now
-from .wording import CORRECTION, DECISION_GROUPS, HOLDS, REVIEWED, sentence
+from .wording import CORRECTION, DECISION_GROUPS, REVIEWED, sentence
 
 # Beside every sheet: the decisions it takes, and the readings each page can use.
 GUIDE = "review-decisions.txt"
@@ -98,7 +100,7 @@ def write_review_sheet(job: dict, sheet: Path, root: Path) -> dict:
                 "disposition": _state(page),
                 "attempt_summary": _summary(root, job, page, _selected(page)),
                 "review_reasons": "; ".join(
-                    f"{HOLDS.get(code, code)} ({code})" for code in page["review_reasons"]
+                    f"{hold_in_words(page, code)} ({code})" for code in shown_holds(page)
                 ),
                 "decision": "",
                 "note": "",
@@ -577,7 +579,7 @@ def _name(job: dict, attempt: dict) -> str:
 def _state(page: dict) -> str:
     """Where the page stands, in words, with its code last."""
     code = page["disposition"]
-    words = REVIEWED.get(code) if page.get("review") is not None else HOLDS.get(code)
+    words = REVIEWED.get(code) if page.get("review") is not None else hold_in_words(page, code)
     return f"{words or code} ({code})"
 
 

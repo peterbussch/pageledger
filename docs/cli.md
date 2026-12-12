@@ -673,7 +673,9 @@ pageledger inspect runs/run-001/ --csv > pages.csv
 Shows a job or a run, recognized as [verify](#verify) recognizes
 them. For a job, `inspect` displays `report.md`, which opens with the job's
 status, the pages that need a person and why, and the next command, then a table
-of the pages and the record of how each was read, or `document.json` with `--json`; `--csv` is for runs and is refused for a job (exit 1).
+of the pages and the record of how each was read. On a terminal it prints only
+that opening, as `process` does when it ends, and the report's path; piped or
+redirected, the whole report. With `--json` it prints `document.json`; `--csv` is for runs and is refused for a job (exit 1).
 
 For a run, it summarizes the run directory: status, page counts, warnings, failures,
 review-queue size, records normalized, grade distributions grouped by evidence
@@ -827,7 +829,7 @@ Configuration sections and defaults:
 | `schema.columns[].name` | string | Required. `type` is `string` (default), `integer`, or `number`; `required` is boolean (default false); `aliases` is a list of strings (default empty). |
 | `schema.checks[]` | list | Optional entries require `name` and `expression`; `tolerance` is a non-negative number (default 0). Expressions allow one `==` and `+`, `-`, `*` over declared numeric columns and numeric constants. |
 | `schema.quality.minimum_required_column_coverage`, `low_confidence_threshold` | numbers 0–1 | Optional grading floors. |
-| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage; `second_opinion` needs `image`; `image` needs a positive `max_image_pages` and `local_image` a positive `max_local_image_pages`. See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
+| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage; `second_opinion` needs `image`; `image` needs `max_image_pages` and `local_image` needs `max_local_image_pages`, written out; 0 pauses the job before that stage (see [one budget](processing-spec.md#one-budget-for-the-job)). See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
 | `processing.limits.max_attempt_pages`, `max_tokens`, `max_cost_usd` | non-negative integer, integer, number | No limit unless set. |
 | `processing.limits.max_image_pages` | non-negative integer | `0`. Must be positive to enable image stage. |
 | `processing.limits.max_local_image_pages` | non-negative integer | `0`; accepted only with a `local_image` stage, and must then be positive. Not counted by `max_image_pages`. |

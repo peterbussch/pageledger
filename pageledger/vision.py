@@ -62,7 +62,14 @@ DEFAULT_PROMPT = (
 
 # Failures a second request could repeat: they stop a tiled page rather than skip a tile.
 _STOPS_A_PAGE = frozenset(
-    {"MODEL_QUOTA", "MODEL_TIMEOUT", "MODEL_HTTP_ERROR", "MODEL_NETWORK_ERROR", "MODEL_UNAVAILABLE"}
+    {
+        "MODEL_AUTH",
+        "MODEL_QUOTA",
+        "MODEL_TIMEOUT",
+        "MODEL_HTTP_ERROR",
+        "MODEL_NETWORK_ERROR",
+        "MODEL_UNAVAILABLE",
+    }
 )
 
 
@@ -637,7 +644,12 @@ class VisionAdapter:
                 if status == 429 and attempt < 2 and delay < min(60, deadline - time.monotonic()):
                     time.sleep(delay)
                     continue
-                code = "MODEL_QUOTA" if status in {402, 429} else "MODEL_HTTP_ERROR"
+                if status in {401, 403}:
+                    code = "MODEL_AUTH"
+                elif status in {402, 429}:
+                    code = "MODEL_QUOTA"
+                else:
+                    code = "MODEL_HTTP_ERROR"
                 raise AdapterFailure(code, http_status=status) from None
             except urllib.error.URLError as error:
                 timed_out = isinstance(error.reason, TimeoutError)

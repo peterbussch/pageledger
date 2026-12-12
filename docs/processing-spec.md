@@ -151,7 +151,7 @@ and optional `prompt`. Left out, `local_text` is chosen by the source (`pdf_text
 for PDFs and page images, `text` otherwise), and `local_ocr` is `pdf_ocr` for PDFs
 and page images; set `local_ocr: null` for no OCR. `local_text` cannot be
 `null`. Set any other stage to `null`, or leave it out, to disable it.
-Image stages are disabled until configured with a positive
+Image stages are disabled until configured with
 `processing.limits.max_image_pages`. An image stage requires an enabled local
 OCR stage; a second opinion requires an image stage. Invalid combinations fail
 before creating a job.
@@ -946,8 +946,8 @@ compare the tiled reading with the literal one in each reading's own order: use
 | Field | Enforcement |
 |---|---|
 | `max_attempt_pages` | Counts attempts, not unique pages: every attempted source page at every stage counts, including failed/uncertain attempts. A local batch larger than the remaining allowance is cut to fit; the job then pauses. At process start, PageLedger prints the maximum possible attempts for the selected pages and configured stages when that projection exceeds this limit. |
-| `max_image_pages` | Required positive limit when image processing is enabled. Counts both image and second-opinion attempts; checked before every call. |
-| `max_local_image_pages` | Required positive limit when a `local_image` stage is configured, and accepted only then. Counts that stage's attempts; checked before every call. |
+| `max_image_pages` | Required when image processing is enabled; 0 pauses the job before the first image call.  Counts both image and second-opinion attempts; checked before every call. |
+| `max_local_image_pages` | Required when a `local_image` stage is configured, and accepted only then; 0 pauses the job before that stage's first call. Counts that stage's attempts; checked before every call. |
 | `max_image_requests` | Required positive limit when `processing.tiling` is configured, and accepted only then. Counts the requests the `image` and `second_opinion` stages send: one per tile of a page read in tiles, one per other page. Checked before every page against the tiles planned for it. `usage.image_requests` in `job.json` holds the count. |
 | `max_tokens` | Accumulates reported usage across stages. Stops at the cap before new work and after a response crosses it. A response can exceed the remaining amount; this is not a provider billing ceiling. Unknown paid token usage prevents another image attempt when this cap is configured. |
 | `max_cost_usd` | Accumulates reported dollar charges. Stops at the cap before new work and after a response crosses it. Unknown paid cost stops another image attempt. The first charge can be unknown or exceed the remaining amount; use a provider-side spending limit for a hard monetary ceiling. |
@@ -959,6 +959,22 @@ done. It continues only when resumed with a higher limit:
 ```bash
 pageledger resume jobs/book --raise-limit max_attempt_pages=200
 ```
+
+A zero image limit, written out, splits a job between two machines. One reads
+the literal rungs and stops before the first image call:
+
+```yaml
+processing:
+  limits:
+    max_image_pages: 0
+```
+
+The job pauses with `budget:max_image_pages` once a page needs the image
+stage. On a machine that can reach the image reader, put the job folder back at
+the `root` it records and the source where `job.json` or a source index finds
+it, with the same PageLedger release installed, then
+`pageledger resume JOB_DIR --raise-limit max_image_pages=N`. A missing limit is
+still refused, so a forgotten limit never pauses a job silently.
 
 `resume` checks the retained attempts before it records the raise. Each raise
 is appended to `limits_history` in `job.json` and the report, with its time and
@@ -1013,10 +1029,20 @@ or one that is empty or only whitespace. The built-in `vision` adapter keeps
 the exact image it sent and an empty reading on every failed request; that
 image is evidence, not a reading. A page whose retry fails the same way is held
 as `provider_failure` for review, and the job goes on to its other pages. Any
-failure of the optional `second_opinion` witness holds only its page. A quota
+failure of the optional `second_opinion` witness holds only its page. An
+authentication failure (`MODEL_AUTH`, HTTP 401 or 403) or a quota
 failure (`MODEL_QUOTA`, HTTP 429) of the `image` stage, a partial output that
-kept text (a reading cut off at `max_tokens`, say), a refusal, and an outcome
-the job cannot know still halt the job.
+kept text from any other failure, and an outcome the job cannot know still halt
+the job.
+A page the image reader declines (`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`),
+or whose reading runs past `max_tokens` (`MODEL_OUTPUT_TRUNCATED`), is not
+requested again: the same request buys the same answer, or the same toss of a
+coin. It is held as `provider_failure` with any partial reading kept as
+evidence, never selected, and the job goes on to its other pages. Before this,
+one such page halted the job and left the rest of the document unread; jobs that
+halted that way stay halted. A cut-off reading still says that `max_tokens`, or
+the model's reasoning, may be set wrong for the document: when many pages are
+held for it, read them again in a new job with other settings, or in tiles.
 
 A page read in tiles follows the same rules, with two additions. A tile the
 model will not read (cut off, filtered, invalid, or empty where the layout

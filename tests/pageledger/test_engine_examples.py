@@ -93,6 +93,50 @@ def test_rapidocr_assembles_text_and_maps_confidence(
     assert result.model.startswith("rapidocr 3.9.2; rec PP-OCRv5 sha256:")
 
 
+def test_rapidocr_close_and_atexit_release_cached_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pageledger.adapters import load_adapter
+    from pageledger.rapidocr_adapter import _release_engines
+
+    class SubEngine:
+        def __init__(self) -> None:
+            self.session = object()
+
+    class Engine:
+        def __init__(self, params):
+            self.params = params
+            self.text_rec = SubEngine()
+
+    _fake_rapidocr(monkeypatch, Engine)
+    rec_dir = tmp_path / "rec_yml"
+    rec_dir.mkdir()
+    (rec_dir / "inference.onnx").write_bytes(b"recognizer")
+    (rec_dir / "inference.yml").write_text(
+        "PostProcess:\n  character_dict:\n    - a\n    - b\n", encoding="utf-8"
+    )
+    adapter = load_adapter("rapidocr", {"rec_model_dir": str(rec_dir)})
+    # close() before _engine is accessed is a safe no-op.
+    adapter.close()
+    engine = adapter._engine
+    first_keys_path = adapter._recognizer_keys_path
+    assert first_keys_path.is_file()
+    assert "_engine" in adapter.__dict__
+    assert engine.text_rec.session is not None
+
+    _release_engines()
+    assert "_engine" not in adapter.__dict__
+    assert "_recognizer_keys_path" not in adapter.__dict__
+    assert not first_keys_path.exists()
+    assert engine.__dict__ == {}
+
+    # Repeated close() is idempotent and subsequent access regenerates keys cleanly.
+    adapter.close()
+    second_keys_path = adapter._recognizer_keys_path
+    assert second_keys_path.is_file()
+    adapter.close()
+
+
 def _box(x0: float, y0: float, x1: float, y1: float) -> list[list[float]]:
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 

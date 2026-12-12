@@ -206,6 +206,7 @@ environment are ignored, so neither can carry a key elsewhere.
 | The provider filtered the content | `MODEL_CONTENT_FILTERED` |
 | The provider declined to recite a source | `MODEL_RECITATION` |
 | The reading was empty | `MODEL_EMPTY_RESPONSE` |
+| HTTP 401 or 403 | `MODEL_AUTH` |
 | HTTP 402 or 429 | `MODEL_QUOTA` |
 | Any other HTTP error, including a redirect | `MODEL_HTTP_ERROR` |
 | No complete answer within `timeout_seconds` | `MODEL_TIMEOUT` |
@@ -217,7 +218,7 @@ environment are ignored, so neither can carry a key elsewhere.
 HTTP 429 is retried at most twice, using `Retry-After` seconds or an HTTP date,
 with 1 s then 2 s backoff when the header is absent or malformed. A delay of
 60 s or more, or one beyond the remaining request timeout, returns `MODEL_QUOTA`
-without retrying early. HTTP 402, timeouts, network errors and other HTTP errors
+without retrying early. HTTP 401, 402, 403, timeouts, network errors and other HTTP errors
 are not retried by the adapter. No key or provider response body enters failure records.
 
 In a job's image stages, every failed request keeps the image it sent, with an

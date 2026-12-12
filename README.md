@@ -55,9 +55,10 @@ words, two engines disagreeing), the job *holds* the page, and the screen says
 how many pages need a person and why: which reading, and what is wrong with
 it. Then:
 
-- `pageledger inspect jobs/book` shows the job's report, `report.md`: where
-  each page stands and which reading was selected, then the record of how
-  every page was read.
+- `pageledger inspect jobs/book` shows where the job stands and names its
+  report, `report.md`: where each page stands and which reading was
+  selected, then the record of how every page was read. Piped, as in
+  `pageledger inspect jobs/book | less`, it prints the whole report.
 - `pageledger review jobs/book` writes a review view into `jobs/book-review`
   to open in a browser: each page's image beside its text. Choose a decision for each
   page or correct its text there, and record the decisions with

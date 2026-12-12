@@ -337,6 +337,57 @@ def test_suspicious_symbol_density_triggers_warning(tmp_path):
     assert entries[0]["text_quality"]["suspicious_symbol_ratio"] >= 0.03
 
 
+TABLE_READING = """\
+Губернія | Мужчинъ | Женщинъ
+--- | ---: | ---:
+Владимірская | 624 | 891
+Костромская | 512 | 730
+
+| Уѣздъ | Всего |
+|---|---|
+| Шуйскій | 1 204 |
+| Ковровскій | 987 |
+| Муромскій | 1 115 |
+"""
+
+
+def test_markdown_table_pipes_are_not_suspicious_symbols(tmp_path):
+    """A model's Markdown table is structure; the same pipes scattered are garble."""
+    scattered = "\n".join(
+        line for line in TABLE_READING.splitlines() if not set(line) <= set("|-: ")
+    )
+    entries = {}
+    for name, text in (
+        ("table", TABLE_READING),
+        ("scattered", scattered),
+        ("garbled", TABLE_READING.replace("624", "6{2}4")),
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "page.txt").write_text(text, encoding="utf-8")
+        out_dir = _run(
+            [folder / "page.txt"],
+            textwrap.dedent("""\
+                schema_version: "0.1"
+                taxonomy:
+                  page_types:
+                    prose:
+                      default_action: transcribe_text
+                run:
+                  adapter: text
+            """),
+            folder,
+        )
+        (entries[name],) = map(json.loads, (out_dir / "quality.jsonl").read_text().splitlines())
+    assert entries["table"]["text_quality"]["suspicious_symbol_count"] == 0
+    assert "suspicious_symbol_density" not in entries["table"]["warnings"]
+    # Without delimiter rows the lines are not a table, and their pipes count.
+    assert entries["scattered"]["text_quality"]["suspicious_symbol_count"] >= 5
+    assert "suspicious_symbol_density" in entries["scattered"]["warnings"]
+    # Garble inside a table still counts.
+    assert entries["garbled"]["text_quality"]["suspicious_symbol_count"] == 2
+
+
 # =========================================================================
 # Fragmented text (lexical shape)
 # =========================================================================
@@ -771,6 +822,22 @@ def test_modern_russian_not_flagged_as_historical(tmp_path):
     entry = _quality_entries(out_dir)[0]
     assert "historical_orthography" not in entry["warnings"]
     assert entry["text_quality"]["prereform_letter_count"] == 0
+
+
+def test_stray_ocr_izhitsa_or_standalone_hard_sign_does_not_flag_soviet_print(tmp_path):
+    """Old OCR layers on Soviet print often invent stray ѵ/ѳ, and grammar textbooks
+    quote standalone (Ъ); neither triggers historical_orthography without ѣ or word-final ъ."""
+    source = tmp_path / "soviet.txt"
+    source.write_text(
+        "Правление ГѴбіоргона на ѵл. Ленина и Коѳфшциѳнт производства в колхозах "
+        "описаны в главе: Мягкий знак (Ъ) и разделительный твердый знак (Ъ).",
+        encoding="utf-8",
+    )
+    out_dir = _run([source], _TEXT_CONFIG, tmp_path)
+    entry = _quality_entries(out_dir)[0]
+    assert entry["text_quality"]["prereform_letter_count"] == 4
+    assert entry["text_quality"]["terminal_hard_sign_count"] == 0
+    assert "historical_orthography" not in entry["warnings"]
 
 
 def test_english_text_reports_zero_orthography_metrics(tmp_path):

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from test_processing import launch, setup  # noqa: F401
 from test_stability import _documented_warning_codes
 
 from pageledger import wording
+from pageledger.checkpoint import read_record
 from pageledger.cli import main
 from pageledger.document_report import (
     build_document_report,
@@ -27,7 +30,7 @@ from pageledger.document_report import (
     render_document_report,
 )
 from pageledger.export import export_job
-from pageledger.processing import resume_job, verify_job
+from pageledger.processing import create_review_sheet, resume_job, verify_job
 from pageledger.processing_policy import _HOLD_ORDER, _WARNING_HOLDS, REVIEW_DISPOSITIONS
 from pageledger.review_html import write_review_html
 
@@ -471,6 +474,24 @@ def test_the_report_process_inspect_and_the_view_count_alike(setup, tmp_path, ca
     assert "; 1 need a person;" in view
 
 
+def test_inspect_on_a_terminal_prints_where_the_job_stands_and_names_the_report(
+    setup,  # noqa: F811
+    capsys,
+    monkeypatch,
+):
+    source, config, out, shared = setup
+    shared.update(defective={2})
+    assert main(["process", str(source), "--config", str(config), "--out", str(out)]) == 0
+    summary = capsys.readouterr().out.splitlines()
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert main(["inspect", str(out)]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == "Finished: 3 pages read; 1 needs a person."
+    assert printed[:-1] == [line for line in summary if line in printed[:-1]]
+    assert printed[-1] == f"The full report: {out / 'report.md'}"
+    assert len(printed) < len(_report(setup).splitlines())
+
+
 # ---------------------------------------------------------------------------
 # Exports carry the hold
 # ---------------------------------------------------------------------------
@@ -512,6 +533,24 @@ def test_tei_and_jsonl_carry_the_hold_and_the_warnings(setup, tmp_path):  # noqa
         text=True,
     )
     assert checked.returncode == 0, checked.stderr
+
+
+def test_the_sheet_and_tei_do_not_call_a_scan_with_ocr_text_blank(setup, tmp_path):  # noqa: F811
+    unsure = ["low_confidence"]
+    setup[3].update(scanned=True, defective=set(), warn={"local_ocr": unsure, "image": unsure})
+    launch(setup, pages="1")
+    # The record keeps every reason; what a person reads names only the one that applies.
+    job = read_record(setup[2] / "job.json")
+    assert job["pages"][0]["review_reasons"] == ["blank_candidate", "low_confidence"]
+    create_review_sheet(setup[2], tmp_path / "sheet.csv")
+    [row] = csv.DictReader((tmp_path / "sheet.csv").open(encoding="utf-8"))
+    assert row["review_reasons"] == "The OCR engine was unsure of many words (low_confidence)"
+    export_job(setup[2], tmp_path / "book.tei", format="tei")
+    tei = ET.fromstring((tmp_path / "book.tei").read_bytes())
+    [page] = tei.findall(f".//{TEI}div[@type='page']")
+    assert [note.get("n") for note in page.findall(f"{TEI}note[@type='hold']")] == [
+        "low_confidence"
+    ]
 
 
 # ---------------------------------------------------------------------------

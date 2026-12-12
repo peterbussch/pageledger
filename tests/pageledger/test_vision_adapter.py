@@ -158,6 +158,8 @@ def test_finish_states_become_typed_failures(pdf, endpoint, finish, content, cod
 @pytest.mark.parametrize(
     ("status", "reply", "code"),
     [
+        (401, READING, "MODEL_AUTH"),
+        (403, READING, "MODEL_AUTH"),
         (429, READING, "MODEL_QUOTA"),
         (402, READING, "MODEL_QUOTA"),
         (500, READING, "MODEL_HTTP_ERROR"),
@@ -165,7 +167,7 @@ def test_finish_states_become_typed_failures(pdf, endpoint, finish, content, cod
         (200, b"not json", "MODEL_INVALID_RESPONSE"),
         (200, b" " * (vision.MAX_RESPONSE_BYTES + 1), "MODEL_INVALID_RESPONSE"),
     ],
-    ids=["429", "402", "500", "redirect", "not-json", "oversized"],
+    ids=["401", "403", "429", "402", "500", "redirect", "not-json", "oversized"],
 )
 def test_endpoint_failures_become_typed_failures(pdf, endpoint, status, reply, code):
     Endpoint.status, Endpoint.reply = status, reply

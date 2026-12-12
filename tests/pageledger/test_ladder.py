@@ -58,6 +58,22 @@ def test_meaningless_ladder_configs_are_refused(processing, message):
         processing_config(_config(**processing), pdf=True)
 
 
+def test_an_image_stage_with_a_zero_limit_written_out_is_accepted():
+    # A written-out 0 means "pause before this stage"; a missing limit is still refused.
+    policy = processing_config(
+        _config(
+            local_image={"adapter": "vision"},
+            image={"adapter": "vision"},
+            limits={"max_image_pages": 0, "max_local_image_pages": 0},
+        ),
+        pdf=True,
+    )
+    assert policy["limits"]["max_image_pages"] == 0
+    assert policy["limits"]["max_local_image_pages"] == 0
+    with pytest.raises(ValueError, match="positive max_image_pages"):
+        processing_config(_config(image={"adapter": "vision"}), pdf=True)
+
+
 def test_a_local_reader_alone_can_be_contested():
     policy = processing_config(
         _config(

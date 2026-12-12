@@ -213,9 +213,9 @@ retries, say so in its own documentation. The recovery rules are in the
 
 Use `pageledger.adapters.AdapterFailure(code, http_status=None,
 partial_result=None)` for a typed terminal failure. Codes are
-`MODEL_TIMEOUT`, `MODEL_HTTP_ERROR`, `MODEL_QUOTA`, `MODEL_OUTPUT_TRUNCATED`,
-`MODEL_NETWORK_ERROR`, `MODEL_INVALID_RESPONSE`, `MODEL_EMPTY_RESPONSE`,
-`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`,
+`MODEL_AUTH`, `MODEL_TIMEOUT`, `MODEL_HTTP_ERROR`, `MODEL_QUOTA`,
+`MODEL_OUTPUT_TRUNCATED`, `MODEL_NETWORK_ERROR`, `MODEL_INVALID_RESPONSE`,
+`MODEL_EMPTY_RESPONSE`, `MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`,
 `MODEL_UNAVAILABLE`, `IMAGE_RENDER_ERROR`, and `IMAGE_EVIDENCE_INVALID`.
 `http_status` is an integer 100–599 or null. `partial_result` is an
 `ExtractionResult` or null. Resumable runs and jobs validate a

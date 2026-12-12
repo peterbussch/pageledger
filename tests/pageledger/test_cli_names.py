@@ -158,6 +158,21 @@ def test_a_folder_that_is_neither_is_refused_naming_what_was_looked_for(
     assert result["status"] == "error" and message in result["error"]
 
 
+@pytest.mark.parametrize(
+    "command",
+    [["review"], ["review", "--sheet", "{out}.csv"], ["export", "--out", "{out}.md"]],
+)
+def test_a_job_command_on_a_missing_folder_says_only_that_it_does_not_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    target, out = tmp_path / "jobs" / "D21", tmp_path / "out"
+    name, *flags = command
+    code, printed, err = _cli(capsys, name, str(target), *(f.format(out=out) for f in flags))
+    assert code == 1 and printed == ""
+    assert err.strip().splitlines() == [f"pageledger: error: {target} does not exist"]
+    assert not target.exists() and not list(tmp_path.glob("out*"))
+
+
 def test_inspect_csv_is_for_runs(job: Path, capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _cli(capsys, "inspect", str(job), "--csv")
     assert code == 1 and out == ""
@@ -580,6 +595,19 @@ def test_doctor_says_what_is_missing_for_ocr() -> None:
     lines = cli._doctor_summary(_doctor_report(tesseract=False))
     assert lines[2].startswith("  No OCR: Tesseract is not installed")
     assert not any("--lang" in line for line in lines)
+
+
+def test_doctor_says_when_the_only_pdftoppm_draws_badly(monkeypatch) -> None:
+    import pageledger.adapters as adapters_module
+
+    report = _doctor_report()
+    report["external_commands"]["pdftoppm"]["path"] = "/env/bin/pdftoppm"
+    assert not any("pdftoppm at" in line for line in cli._doctor_summary(report))
+    monkeypatch.setattr(adapters_module, "_pdftoppm_problem", lambda path: "it draws boxes")
+    assert (
+        "  Scanned PDFs may not render right. pdftoppm at /env/bin/pdftoppm: it draws boxes. "
+        "Install poppler."
+    ) in cli._doctor_summary(report)
 
 
 def test_doctor_text_opens_with_the_summary_and_json_is_unchanged(

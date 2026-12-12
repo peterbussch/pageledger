@@ -354,6 +354,7 @@
     "adapter_failure_codes": [
       "IMAGE_EVIDENCE_INVALID",
       "IMAGE_RENDER_ERROR",
+      "MODEL_AUTH",
       "MODEL_CONTENT_FILTERED",
       "MODEL_EMPTY_RESPONSE",
       "MODEL_HTTP_ERROR",

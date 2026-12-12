@@ -594,6 +594,7 @@ def test_token_budget_accumulates_across_local_and_ocr(setup):
 
 
 def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monkeypatch):
+    # A reading cut off at max_tokens holds its page; the job goes on to the others.
     from pageledger.adapters import AdapterFailure
 
     original = StageAdapter.extract
@@ -605,7 +606,7 @@ def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monk
         return result
 
     monkeypatch.setattr(StageAdapter, "extract", clipped)
-    assert launch(setup)["status"] == "halted"
+    assert launch(setup)["status"] == "completed"
     job = read_record(setup[2] / "job.json")
     page = job["pages"][1]
     assert page["disposition"] == "provider_failure"
@@ -614,7 +615,7 @@ def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monk
     assert partial["failure"]["code"] == "MODEL_OUTPUT_TRUNCATED"
     assert (setup[2] / partial["raw_artifact"]).read_text() == TEXT
     calls = list(setup[3]["calls"])
-    assert resume_job(setup[2])["status"] == "halted"
+    assert resume_job(setup[2])["status"] == "completed"
     assert setup[3]["calls"] == calls
     assert verify_job(setup[2])["status"] == "pass"
     (setup[2] / partial["raw_artifact"]).unlink()
@@ -1816,6 +1817,27 @@ def _failing_image(monkeypatch, fails):
     monkeypatch.setattr(StageAdapter, "extract", flaky)
 
 
+@pytest.mark.parametrize(
+    "code", ["MODEL_CONTENT_FILTERED", "MODEL_RECITATION", "MODEL_OUTPUT_TRUNCATED"]
+)
+def test_a_page_the_image_reader_refuses_or_cuts_off_is_held_and_the_job_goes_on(
+    setup, monkeypatch, code
+):
+    # One refused or cut-off page must not leave the rest of a volume unread. It is not
+    # asked again: the same request buys the same answer, or the same toss of a coin.
+    _failing_image(monkeypatch, {2: 1, "code": code})
+    assert launch(setup)["status"] == "completed"
+    pages = read_record(setup[2] / "job.json")["pages"]
+    images = {
+        page["page_number"]: [a["outcome"] for a in page["attempts"] if a["stage"] == "image"]
+        for page in pages
+    }
+    assert images == {1: [], 2: ["failed"], 3: ["completed"]}
+    assert pages[1]["disposition"] == "provider_failure"
+    assert pages[1]["next_action"] == "review"
+    assert verify_job(setup[2])["status"] == "pass"
+
+
 def test_a_timed_out_image_page_is_read_again_once(setup, monkeypatch):
     # The retry is one more image request; the pages after it in its batch are still read.
     _batched(setup, max_image_pages=7)
@@ -1877,6 +1899,29 @@ def test_a_retry_stopped_by_the_image_budget_is_owed_after_a_raise(setup, monkey
     assert verify_job(setup[2])["status"] == "pass"
 
 
+def test_a_zero_image_budget_reads_the_cheaper_rungs_then_pauses_before_any_image_call(setup):
+    # One machine reads the literal rungs; another, which can reach the image reader,
+    # resumes the job in the same folder with a raised limit.
+    data = yaml.safe_load(setup[1].read_text())
+    data["processing"]["limits"]["max_image_pages"] = 0
+    setup[1].write_text(yaml.safe_dump(data))
+
+    assert launch(setup)["status"] == "paused_budget"
+    job = read_record(setup[2] / "job.json")
+    assert job["halt_reason"] == "budget:max_image_pages"
+    assert job["usage"]["image_calls"] == 0
+    assert [c for c in setup[3]["calls"] if c[0] == "image"] == []
+    assert ("local_ocr", 2) in setup[3]["calls"] and ("local_ocr", 3) in setup[3]["calls"]
+    assert verify_job(setup[2])["status"] == "pass"
+
+    assert resume_job(setup[2], raise_limits={"max_image_pages": 2})["status"] == "completed"
+    job = read_record(setup[2] / "job.json")
+    assert [c for c in setup[3]["calls"] if c[0] == "image"] == [("image", 2), ("image", 3)]
+    raised = [(h["limit"], h["previous"], h["value"]) for h in job["limits_history"]]
+    assert raised == [("max_image_pages", 0, 2)]
+    assert verify_job(setup[2])["status"] == "pass"
+
+
 def test_a_page_reviewed_during_the_pause_is_not_retried(setup, monkeypatch, tmp_path):
     data = yaml.safe_load(setup[1].read_text())
     data["processing"]["limits"]["max_image_pages"] = 1
@@ -1923,6 +1968,29 @@ def test_an_image_quota_failure_still_halts_the_job(setup, monkeypatch):
     assert read_record(setup[2] / "job.json")["halt_reason"].startswith(
         "attempt_stopped:image-0002:"
     )
+    assert verify_job(setup[2])["status"] == "pass"
+
+
+def test_an_image_auth_failure_halts_the_job_and_resume_finishes_it(setup, monkeypatch):
+    _batched(setup)
+    _failing_image(monkeypatch, {2: 1, "code": "MODEL_AUTH"})
+    result = launch(setup)
+    assert result["status"] == "halted"
+    halted_job = read_record(setup[2] / "job.json")
+    assert halted_job["halt_reason"].startswith("attempt_stopped:image-0002:")
+    assert "pageledger resume" in halted_job["next_action"]
+    assert verify_job(setup[2])["status"] == "pass"
+
+    resumed = resume_job(setup[2])
+    assert resumed["status"] == "completed"
+    final_job = read_record(setup[2] / "job.json")
+    page2 = next(p for p in final_job["pages"] if p["page_number"] == 2)
+    page3 = next(p for p in final_job["pages"] if p["page_number"] == 3)
+    assert [a["outcome"] for a in page2["attempts"] if a["stage"] == "image"] == [
+        "failed",
+        "completed",
+    ]
+    assert [a["outcome"] for a in page3["attempts"] if a["stage"] == "image"] == ["completed"]
     assert verify_job(setup[2])["status"] == "pass"
 
 
