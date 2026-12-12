@@ -11,11 +11,15 @@ Colab: high-RAM CPU VM (8 vCPU), Tesseract, Leptonica and Poppler pinned to the
 Mini's builds from conda-forge. Every job ran Colab → Drive → Mini in the same
 folder path; each verifies.
 
-> **2026-12-11:** the image rung's reader no longer exists. Google suspended the
-> Antigravity account on 2026-12-10 for bulk use of its login through OmniRoute (this
-> pilot's Hydrogen and Neon calls were part of that volume), and Peter removed every
-> `agy/` route. The Gold dev scores below for the image stages cannot be reproduced
-> with the same reader; a new image reader must pass the gate again.
+> **2026-12-11 update:** Google temporarily suspended the Antigravity account on
+> 2026-12-10 due to bulk login proxying through OmniRoute during Wave 1 (which
+> returned HTTP 401 across 2,849 pages). The Antigravity account is now
+> **unsuspended**, while `agy/` routes remain permanently removed **from the
+> OmniRoute proxy** (`agy` is permitted direct/native only, never via OmniRoute).
+> The Gold dev scores below for the OmniRoute image stages cannot be reproduced
+> on that retired proxy route; bulk Colab/Foundry image rungs must call an
+> authorized direct endpoint with rate discipline, pair with a second-family
+> open-weight witness (`Qwen4-35B-A3B`), or halt fast on `401`/`403` (`MODEL_AUTH`).
 
 Scores are the text-level LedgerBench score (`scripts/colab/ledgerbench_text_score.py`:
 number F1, word F1, orthography fidelity on stratum a, and sum-check evidence),
