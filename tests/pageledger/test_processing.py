@@ -1971,6 +1971,29 @@ def test_an_image_quota_failure_still_halts_the_job(setup, monkeypatch):
     assert verify_job(setup[2])["status"] == "pass"
 
 
+def test_an_image_auth_failure_halts_the_job_and_resume_finishes_it(setup, monkeypatch):
+    _batched(setup)
+    _failing_image(monkeypatch, {2: 1, "code": "MODEL_AUTH"})
+    result = launch(setup)
+    assert result["status"] == "halted"
+    halted_job = read_record(setup[2] / "job.json")
+    assert halted_job["halt_reason"].startswith("attempt_stopped:image-0002:")
+    assert "pageledger resume" in halted_job["next_action"]
+    assert verify_job(setup[2])["status"] == "pass"
+
+    resumed = resume_job(setup[2])
+    assert resumed["status"] == "completed"
+    final_job = read_record(setup[2] / "job.json")
+    page2 = next(p for p in final_job["pages"] if p["page_number"] == 2)
+    page3 = next(p for p in final_job["pages"] if p["page_number"] == 3)
+    assert [a["outcome"] for a in page2["attempts"] if a["stage"] == "image"] == [
+        "failed",
+        "completed",
+    ]
+    assert [a["outcome"] for a in page3["attempts"] if a["stage"] == "image"] == ["completed"]
+    assert verify_job(setup[2])["status"] == "pass"
+
+
 def test_a_token_limit_keeps_pages_one_at_a_time(setup):
     from pageledger.processing import _batching
 

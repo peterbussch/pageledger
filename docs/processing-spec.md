@@ -1029,7 +1029,8 @@ or one that is empty or only whitespace. The built-in `vision` adapter keeps
 the exact image it sent and an empty reading on every failed request; that
 image is evidence, not a reading. A page whose retry fails the same way is held
 as `provider_failure` for review, and the job goes on to its other pages. Any
-failure of the optional `second_opinion` witness holds only its page. A quota
+failure of the optional `second_opinion` witness holds only its page. An
+authentication failure (`MODEL_AUTH`, HTTP 401 or 403) or a quota
 failure (`MODEL_QUOTA`, HTTP 429) of the `image` stage, a partial output that
 kept text from any other failure, and an outcome the job cannot know still halt
 the job.

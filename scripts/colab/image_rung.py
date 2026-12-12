@@ -261,8 +261,8 @@ class ImageRung:
         marker = "image.done" if result.get("status") == "completed" else "image.halted"
         failed_only = self.image_read_nothing(job)
         if marker == "image.done" and failed_only:
-            # PageLedger 0.9.1 holds a page whose request failed (an HTTP 401, say) as
-            # provider_failure and completes the job; that is not an image rung.
+            # Earlier 0.9.1 builds held HTTP 401 as provider_failure and completed; 0.9.1+ halts
+            # on MODEL_AUTH, and this guard still catches runs where 5xx/refusals left 0 pages read.
             marker = "image.halted"
             result = {**result, "halt_reason": f"no image request succeeded ({failed_only})"}
         record = {"sha12": sha12, "utc": time.time(), **result}

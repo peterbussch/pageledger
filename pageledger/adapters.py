@@ -53,6 +53,7 @@ class ExtractionResult:
 
 ADAPTER_FAILURE_CODES = frozenset(
     {
+        "MODEL_AUTH",
         "MODEL_TIMEOUT",
         "MODEL_HTTP_ERROR",
         "MODEL_QUOTA",

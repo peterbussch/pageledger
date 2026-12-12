@@ -499,6 +499,8 @@ def _run_pages(
     if adapter is None and (not dry_run or routes_path is not None):
         if effective_adapter_name is not None:
             adapter = load_adapter(effective_adapter_name, effective_adapter_options)
+            if callable(getattr(adapter, "close", None)):
+                _carriers.callback(adapter.close)
     recovery_job = _checkpoint.job if _checkpoint is not None else None
     if not dry_run and routes_path is None and recovery_job is None and not config.has_page_types:
         raise ValueError(

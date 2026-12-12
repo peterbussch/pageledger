@@ -234,6 +234,24 @@ def test_a_quota_failure_stops_the_page_with_the_tiles_read_so_far(tiled):
     validate_tile_text(partial.input_evidence, partial.content)
 
 
+def test_an_auth_failure_stops_the_page_with_the_tiles_read_so_far(tiled):
+    read, plan, run, _, log = tiled
+    answers = [reply("text 0"), AdapterFailure("MODEL_AUTH", http_status=401), reply("never")]
+    with pytest.raises(AdapterFailure) as caught:
+        read(answers)
+    assert caught.value.code == "MODEL_AUTH"
+    partial = caught.value.partial_result
+    assert partial.content == "text 0"
+    tiles = partial.input_evidence["tiles"]
+    assert [(t["tile_id"], t["outcome"], t["failure_code"]) for t in tiles] == [
+        ("t01", "completed", None),
+        ("t02", "failed", "MODEL_AUTH"),
+    ]
+    assert len(log.read_text().splitlines()) == 2
+    validate_input_evidence(partial.input_evidence, root=run)
+    validate_tile_text(partial.input_evidence, partial.content)
+
+
 def test_tiles_served_by_different_models_fail_the_page(tiled):
     read, plan, _, _, _ = tiled
     answers = [reply(f"text {n}") for n in range(len(plan["tiles"]))]

@@ -16,6 +16,10 @@ recursive-include schemas *.json
 # Never let it into the sdist even when present on disk.
 exclude docs/autoresearch.md
 exclude _session_research.md
+exclude PILOT-REPORT.md
+exclude PAGELEDGER-NEEDS.md
+prune reports
+prune scripts/colab
 recursive-exclude prompts *
 recursive-exclude assets *
 prune brand
