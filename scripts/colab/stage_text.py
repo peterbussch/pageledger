@@ -21,10 +21,41 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import tarfile
+from pathlib import Path
 
-from image_rung import DRIVE_ROOT, MIRROR, rclone, venv_for
+# These helpers were in image_rung.py, which was retired with OmniRoute on 2026-12-13
+# (git history keeps it).
+MIRROR = Path(os.environ.get("PL_MIRROR", Path.home() / "Archives/foundry-2026-12/pl-work"))
+DRIVE_ROOT = os.environ.get("PL_DRIVE_ROOT", "gdrive:Foundry-2026-12")
+
+
+def rclone(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["rclone", *args], text=True, capture_output=True, check=check)
+
+
+def venv_for(commit12: str) -> Path:
+    """The PageLedger release that wrote a job; a job resumes only under the same code."""
+    venv = MIRROR / "venvs" / commit12
+    if (venv / "bin/pageledger").exists():
+        return venv
+    source = MIRROR / "venvs" / f"{commit12}-src"
+    shutil.rmtree(source, ignore_errors=True)
+    source.mkdir(parents=True)
+    with tarfile.open(MIRROR / "runtime" / f"pageledger-{commit12}.tar") as archive:
+        archive.extractall(source, filter="data")
+    extras = ["--extra", "pdf", "--extra", "rapidocr", "--extra", "ru"]
+    subprocess.run(
+        ["uv", "sync", "-q", "--frozen", "--no-dev", "--no-editable", *extras],
+        cwd=source,
+        env=dict(os.environ, UV_PROJECT_ENVIRONMENT=str(venv)),
+        check=True,
+    )
+    return venv
+
 
 STAGED = MIRROR.parent / "staged-text" / "pageledger"
 MANIFEST = MIRROR.parent / "manifests" / "census-holdings.jsonl"
