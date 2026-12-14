@@ -8,7 +8,7 @@ rung on the Mac mini, with one job per volume and every reading in its record.
 | `prepare_runtime.sh [--upload]` | Mac | builds `MIRROR/runtime/`: pinned tessdata (rus, eng, osd, orus), RapidOCR PP-OCRv5 models, a `git archive` of PageLedger, `MANIFEST.sha256`; uploads it to `DRIVE_ROOT/runtime/` |
 | `start.sh SESSION RUN_ID SHARD` | Mac | provisions a high-RAM CPU session (or `--gpu`), uploads the gdrive rclone section, starts `vm_launch.sh` detached |
 | `vm_launch.sh`, `vm_runner.py` | VM | setup, then one shard: done markers, restore and resume, a sync every 5 minutes, held pages to `held-pages/`, `STOP`, `DONE.json` or `FAILED.json` |
-| `ladder.yml` | both | `local_text` → Tesseract `rus+orus` → RapidOCR → Hydrogen → Neon; the image stages have `max_image_pages: 0`. The `agy/` routes they name were removed from OmniRoute on 2026-12-10, so the image stages cannot run until another reader is configured |
+| `ladder.yml` | both | `local_text` → Tesseract `rus+orus` → RapidOCR. The Hydrogen and Neon image stages (`agy/` routes through OmniRoute) were removed on 2026-12-13; a native image reader must be configured before `image_rung.py` has work. `ladder-gpu.yml` adds the VM's Qwen4 `local_image` rung |
 | `make_shards.py` | Mac | bulk shards from the holdings manifest: scans on Drive with a cleared licence, balanced by page count |
 | `wave.sh WAVE PARALLEL SHARD...` | Mac | starts and supervises a wave of shards, a few VMs at once, with the stop conditions; needs `PL_COMMIT` |
 | `image_rung.py` | Mac | resumes paused jobs with a raised image limit; 4 jobs by day (8 requests in flight), 1 from 02:15 to 04:45; canary breaker and stop conditions |
