@@ -643,9 +643,10 @@ processing:
   image:
     adapter: vision
     adapter_options:
-      base_url: http://127.0.0.1:20128/v1
-      model: codex/gpt-6.1-sol
-      env_key: OMNIROUTE_API_KEY
+      base_url: https://gateway.example.org/v1
+      model: YOUR_HOSTED_MODEL
+      env_key: GATEWAY_API_KEY
+      allow_remote: true
     prompt: |
       Transcribe this printed page exactly as printed, for a scholarly digital edition.
       Keep the original spelling, punctuation and line breaks; do not correct or modernise.
@@ -769,7 +770,7 @@ page image, by an agent or a person, outside PageLedger:
 ```bash
 pageledger adjudicate jobs/book --packets packets/book
 # an adjudicator answers each packet
-pageledger adjudicate jobs/book --decisions packets/book --reviewer agent:sol
+pageledger adjudicate jobs/book --decisions packets/book --reviewer agent:luna
 ```
 
 `--packets` writes, for every page with open spans, `<page_id>.json` with the
