@@ -21,7 +21,10 @@ def load_route_map(
     if not route_path.is_file():
         raise ValueError(f"Route map does not exist: {path}")
     try:
-        loaded = yaml.safe_load(route_path.read_text(encoding="utf-8"))
+        loaded = yaml.load(
+            route_path.read_text(encoding="utf-8"),
+            Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+        )
     except yaml.YAMLError as exc:
         raise ValueError(f"Could not parse route map YAML: {path}") from exc
     if not isinstance(loaded, dict):

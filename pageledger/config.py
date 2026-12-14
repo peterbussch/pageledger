@@ -445,11 +445,14 @@ class PageLedgerConfig:
         return value if isinstance(value, dict) else None
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def load_config(path: Path, *, validate_adapter: bool = True) -> PageLedgerConfig:
     if not path.exists():
         raise ValueError(f"Config path does not exist: {path}")
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        loaded = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     except yaml.YAMLError as exc:
         raise ValueError(f"Could not parse config YAML: {path}") from exc
     if loaded is None:

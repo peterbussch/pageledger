@@ -525,10 +525,17 @@ def _run_pages(
         if _requires_adapter(action) and not adapter.supports(action):
             raise ValueError(f"Adapter '{adapter.name}' does not support action '{action}'")
 
+    from ._session_cache import current_session_cache
+
+    cache = current_session_cache()
     adapter_profile = (
         _reproducibility_profile
         if _loaded_adapter is not None
-        else build_reproducibility_profile(adapter)
+        else (
+            cache.reproducibility_profile(adapter, lambda: build_reproducibility_profile(adapter))
+            if cache is not None
+            else build_reproducibility_profile(adapter)
+        )
         if adapter is not None and not dry_run
         else None
     )
@@ -565,7 +572,10 @@ def _run_pages(
         return _planned_page_count(source, adapter=adapter, adapter_name=effective_adapter_name)
 
     if adapter is not None and not dry_run and callable(getattr(adapter, "preflight", None)):
-        adapter.preflight(input_paths)
+        if cache is not None:
+            cache.preflight_once(adapter, input_paths)
+        else:
+            adapter.preflight(input_paths)
     if _checkpoint is None:
         _validate_out_dir(out_dir)
 
@@ -1703,15 +1713,24 @@ def _requires_adapter(action: str) -> bool:
 
 
 def _planned_page_count(source: Path, *, adapter: Any, adapter_name: str | None) -> int:
-    if adapter is not None:
-        return adapter_page_count(adapter, source)
-    if source.suffix.lower() == ".pdf":
-        if adapter_name in {"pdf_ocr", "vision"}:
-            return ocr_pdf_page_count(source)
-        if adapter_name in PDF_ADAPTER_NAMES or adapter_name is None:
-            return pdf_page_count(source)
-        return 1
-    return paginate(source, allow_pdf=False)
+    from ._session_cache import current_session_cache
+
+    def _compute() -> int:
+        if adapter is not None:
+            return adapter_page_count(adapter, source)
+        if source.suffix.lower() == ".pdf":
+            if adapter_name in {"pdf_ocr", "vision"}:
+                return ocr_pdf_page_count(source)
+            if adapter_name in PDF_ADAPTER_NAMES or adapter_name is None:
+                return pdf_page_count(source)
+            return 1
+        return paginate(source, allow_pdf=False)
+
+    cache = current_session_cache()
+    if cache is not None:
+        key_name = getattr(adapter, "name", adapter_name) if adapter is not None else adapter_name
+        return cache.page_count(source, key_name, _compute)
+    return _compute()
 
 
 def _apply_adapter_path(adapter_path: Path | None) -> None:
@@ -2033,6 +2052,11 @@ def _utc_now_compact() -> str:
 
 
 def _sha256_path(path: Path) -> str:
+    from ._session_cache import current_session_cache
+
+    cache = current_session_cache()
+    if cache is not None:
+        return cache.file_sha256(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):

@@ -1,0 +1,268 @@
+"""Scoped per-execution stat-verified cache for document job processing.
+
+Active only while ``process()`` or ``resume_job()`` runs, and discarded when the
+call exits. Every cached entry is keyed by live filesystem ``stat`` identity
+(device, inode, size, mtime_ns), so any source or artifact mutation during a job
+misses the cache immediately and triggers full re-hashing and verification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+_FileSig = tuple[int, int, int, int]
+_DirSig = tuple[tuple[str, int, int, int, int], ...]
+
+
+def _file_sig(path: Path) -> _FileSig | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _dir_sig(path: Path) -> _DirSig | None:
+    try:
+        entries: list[tuple[str, int, int, int, int]] = []
+        with os.scandir(path) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=True)
+                entries.append((entry.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        entries.sort()
+        return tuple(entries)
+    except OSError:
+        return None
+
+
+def _stage_disk_sig(child: Path) -> tuple[Any, ...] | None:
+    """Stat signature of a completed child run's durable verification inputs."""
+    manifest_sig = _file_sig(child / "manifest.json")
+    checkpoint_sig = _file_sig(child / "checkpoint.json")
+    if manifest_sig is None or checkpoint_sig is None:
+        return None
+    pages_sig = _dir_sig(child / ".checkpoint" / "pages")
+    raw_sig = _dir_sig(child / "raw")
+    norm_sig = _dir_sig(child / "normalized")
+    if pages_sig is None or raw_sig is None or norm_sig is None:
+        return None
+    return (
+        manifest_sig,
+        checkpoint_sig,
+        _file_sig(child / "config-snapshot.yml"),
+        _file_sig(child / "audit.json"),
+        pages_sig,
+        raw_sig,
+        norm_sig,
+    )
+
+
+def _adapter_key(adapter: Any) -> tuple[Any, ...] | None:
+    try:
+        cls = type(adapter)
+        state = getattr(adapter, "__dict__", None)
+        frozen_state = (
+            tuple(sorted((k, repr(v)) for k, v in state.items() if not k.startswith("_")))
+            if isinstance(state, dict)
+            else repr(adapter)
+        )
+        return (
+            cls.__module__,
+            cls.__qualname__,
+            getattr(adapter, "name", None),
+            getattr(adapter, "version", None),
+            frozen_state,
+        )
+    except Exception:
+        return None
+
+
+class SessionCache:
+    """Thread-safe stat-verified cache scoped to one document job invocation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._file_sha256: dict[tuple[str, _FileSig], str] = {}
+        self._image_sources: dict[tuple[str, Any], Any] = {}
+        self._page_counts: dict[tuple[str, _FileSig, str | None], int] = {}
+        self._package_sha256: tuple[_DirSig, str] | None = None
+        self._adapter_profiles: dict[tuple[Any, ...], Any] = {}
+        self._preflighted: set[tuple[Any, ...]] = set()
+        self._verified_stages: dict[
+            tuple[str, str], tuple[tuple[Any, ...], str, list[dict[str, Any]]]
+        ] = {}
+        self._pdf_readers: dict[tuple[str, _FileSig], tuple[Any, Any]] = {}
+
+    def close(self) -> None:
+        with self._lock:
+            readers = list(self._pdf_readers.values())
+            self._pdf_readers.clear()
+        for handle, _reader in readers:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def pdf_reader(self, path: Path, opener: Callable[[Any], Any]) -> Any | None:
+        """Return an open, stat-verified PDF reader for the duration of this session."""
+        resolved = str(path.resolve())
+        sig = _file_sig(path)
+        if sig is None:
+            return None
+        key = (resolved, sig)
+        with self._lock:
+            hit = self._pdf_readers.get(key)
+            if hit is not None:
+                return hit[1]
+            handle = path.open("rb")
+            try:
+                reader = opener(handle)
+            except Exception:
+                handle.close()
+                raise
+            self._pdf_readers[key] = (handle, reader)
+            return reader
+
+    def file_sha256(self, path: Path) -> str:
+        resolved = str(path.resolve())
+        sig = _file_sig(path)
+        if sig is not None:
+            key = (resolved, sig)
+            with self._lock:
+                hit = self._file_sha256.get(key)
+            if hit is not None:
+                return hit
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        if sig is not None:
+            with self._lock:
+                self._file_sha256[(resolved, sig)] = digest
+        return digest
+
+    def image_source(self, path: Path, reader: Callable[[Path], T]) -> T:
+        resolved = str(path.resolve())
+        sig: Any = _dir_sig(path) if path.is_dir() else _file_sig(path)
+        if sig is not None:
+            key = (resolved, sig)
+            with self._lock:
+                hit = self._image_sources.get(key)
+            if hit is not None:
+                return hit  # type: ignore[no-any-return]
+        result = reader(path)
+        if sig is not None:
+            with self._lock:
+                self._image_sources[(resolved, sig)] = result
+        return result
+
+    def page_count(self, path: Path, adapter_name: str | None, counter: Callable[[], int]) -> int:
+        resolved = str(path.resolve())
+        sig = _file_sig(path)
+        if sig is not None:
+            key = (resolved, sig, adapter_name)
+            with self._lock:
+                hit = self._page_counts.get(key)
+            if hit is not None:
+                return hit
+        count = counter()
+        if sig is not None:
+            with self._lock:
+                self._page_counts[(resolved, sig, adapter_name)] = count
+        return count
+
+    def package_code_sha256(self, package_dir: Path, computer: Callable[[], str]) -> str:
+        sig = _dir_sig(package_dir)
+        if sig is not None:
+            with self._lock:
+                if self._package_sha256 is not None and self._package_sha256[0] == sig:
+                    return self._package_sha256[1]
+        digest = computer()
+        if sig is not None:
+            with self._lock:
+                self._package_sha256 = (sig, digest)
+        return digest
+
+    def reproducibility_profile(self, adapter: Any, builder: Callable[[], Any]) -> Any:
+        key = _adapter_key(adapter)
+        if key is not None:
+            with self._lock:
+                if key in self._adapter_profiles:
+                    return self._adapter_profiles[key]
+        profile = builder()
+        if key is not None:
+            with self._lock:
+                self._adapter_profiles[key] = profile
+        return profile
+
+    def preflight_once(self, adapter: Any, inputs: list[Path]) -> None:
+        key = _adapter_key(adapter)
+        sigs = tuple(
+            (str(p.resolve()), _dir_sig(p) if p.is_dir() else _file_sig(p)) for p in inputs
+        )
+        full_key = (key, sigs) if key is not None else None
+        if full_key is not None:
+            with self._lock:
+                if full_key in self._preflighted:
+                    return
+        adapter.preflight(inputs)
+        if full_key is not None:
+            with self._lock:
+                self._preflighted.add(full_key)
+
+    def get_verified_stage(
+        self, stage_id: str, child: Path, config_sha256: str
+    ) -> list[dict[str, Any]] | None:
+        sig = _stage_disk_sig(child)
+        if sig is None:
+            return None
+        key = (stage_id, str(child))
+        with self._lock:
+            entry = self._verified_stages.get(key)
+        if entry is None or entry[0] != sig or entry[1] != config_sha256:
+            return None
+        return [dict(attempt) for attempt in entry[2]]
+
+    def put_verified_stage(
+        self, stage_id: str, child: Path, config_sha256: str, attempts: list[dict[str, Any]]
+    ) -> None:
+        sig = _stage_disk_sig(child)
+        if sig is None:
+            return
+        key = (stage_id, str(child))
+        frozen = [dict(attempt) for attempt in attempts]
+        with self._lock:
+            self._verified_stages[key] = (sig, config_sha256, frozen)
+
+
+_CURRENT: ContextVar[SessionCache | None] = ContextVar("pageledger_session_cache", default=None)
+
+
+def current_session_cache() -> SessionCache | None:
+    return _CURRENT.get()
+
+
+@contextmanager
+def session_cache() -> Iterator[SessionCache]:
+    """Install a fresh per-execution cache (or reuse an enclosing one)."""
+    existing = _CURRENT.get()
+    if existing is not None:
+        yield existing
+        return
+    cache = SessionCache()
+    token = _CURRENT.set(cache)
+    try:
+        yield cache
+    finally:
+        cache.close()
+        _CURRENT.reset(token)

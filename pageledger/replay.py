@@ -318,16 +318,27 @@ def _hash_named_files(files: list[tuple[str, Path]]) -> str:
 
 
 def _package_code_sha256() -> str:
+    from ._session_cache import current_session_cache
+
     package_dir = Path(__file__).resolve().parent
-    files = [
-        (path.relative_to(package_dir).as_posix(), path)
-        for path in package_dir.glob("*.py")
-        if path.is_file()
-    ]
-    return _hash_named_files(files)
+
+    def _compute() -> str:
+        files = [
+            (path.relative_to(package_dir).as_posix(), path)
+            for path in package_dir.glob("*.py")
+            if path.is_file()
+        ]
+        return _hash_named_files(files)
+
+    cache = current_session_cache()
+    if cache is not None:
+        return cache.package_code_sha256(package_dir, _compute)
+    return _compute()
 
 
 def _adapter_code_sha256(adapter: Any) -> str:
+    from ._session_cache import current_session_cache
+
     source = inspect.getsourcefile(type(adapter))
     if not source:
         raise ValueError("Cannot locate regular source/module file for adapter code")
@@ -335,6 +346,9 @@ def _adapter_code_sha256(adapter: Any) -> str:
     if not path.is_file():
         raise ValueError("Cannot locate regular source/module file for adapter code")
     try:
+        cache = current_session_cache()
+        if cache is not None:
+            return cache.file_sha256(path)
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError as exc:
         raise ValueError(f"Cannot read adapter source/module file: {exc}") from exc

@@ -1050,7 +1050,10 @@ def _check_derived(
             snapshot = _safe_resolve(root / "align-schema-snapshot.yml")
             if snapshot is None or snapshot.parent != root or not snapshot.is_file():
                 return  # reported with the alignment schema hash check
-            loaded = yaml.safe_load(snapshot.read_text(encoding="utf-8"))
+            loaded = yaml.load(
+                snapshot.read_text(encoding="utf-8"),
+                Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+            )
             spec = load_schema_spec({"schema": loaded.get("schema", loaded)})
         else:
             spec = load_schema_spec(config)
@@ -1387,7 +1390,7 @@ def _load_artifact(key: str, path: Path) -> Any:
         return path.read_text(encoding="utf-8")
     text = path.read_text(encoding="utf-8")
     if key in {"config_snapshot", "route_map", "rerun_manifest"}:
-        value = yaml.safe_load(text)
+        value = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         if not isinstance(value, dict):
             raise ValueError("top level must be a mapping")
         return value

@@ -12,7 +12,7 @@ import shlex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from uuid import uuid4
 import yaml
 
 from . import adjudication, corrections, processing_policy, runner
+from ._session_cache import current_session_cache, session_cache
 from .adapters import (
     PageLedgerDiagnostic,
     check_recorded_names,
@@ -107,11 +108,17 @@ def _page_id(number: int) -> str:
 
 
 def _save(job: dict, root: Path) -> None:
-    value = copy.deepcopy(job)
-    for page in value["pages"]:
-        for attempt in page["attempts"]:
-            attempt.pop("text", None)
-    write_record(root / "job.json", value)
+    pages = [
+        {
+            **page,
+            "attempts": [
+                {k: v for k, v in attempt.items() if k != "text"} if "text" in attempt else attempt
+                for attempt in page["attempts"]
+            ],
+        }
+        for page in job["pages"]
+    ]
+    write_record(root / "job.json", {**job, "pages": pages})
 
 
 def _publish(job: dict, root: Path, *, check_source: bool = True) -> dict:
@@ -509,14 +516,15 @@ def process(
     warnings = _process_run_settings(load_config(config_path, validate_adapter=False).data)
     token = _progress.set(progress)
     try:
-        result = _process(
-            source=source,
-            config_path=config_path,
-            out_dir=out_dir,
-            pages=pages,
-            adapter_path=adapter_path,
-            review_path=review_path,
-        )
+        with session_cache():
+            result = _process(
+                source=source,
+                config_path=config_path,
+                out_dir=out_dir,
+                pages=pages,
+                adapter_path=adapter_path,
+                review_path=review_path,
+            )
     finally:
         _progress.reset(token)
     if warnings:
@@ -900,6 +908,7 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         page["review_reasons"] = []
         contested_before[page["page_id"]] = page.pop("contested", None)
         page.pop("edition", None)
+    cache = current_session_cache() if materialize else None
     for stage in job["stages"]:
         child = _safe(root, stage["run_path"])
         if stage["status"] == "not_started":
@@ -911,6 +920,14 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             if stage["status"] not in {"planned", "running"}:
                 raise ValueError("Completed child run is missing")
             continue
+        if cache is not None and stage["status"] == "completed":
+            cached_attempts = cache.get_verified_stage(
+                stage["stage_id"], child, stage["config_sha256"]
+            )
+            if cached_attempts is not None:
+                for attempt in cached_attempts:
+                    pages[attempt["page_id"]]["attempts"].append(attempt)
+                continue
         if not (child / "checkpoint.json").exists():
             if stage["status"] == "completed":
                 raise ValueError("Completed child recovery plan is missing")
@@ -945,6 +962,8 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             verification = verify_run(child, check_external_sources=False)
             if verification["status"] != "pass":
                 raise ValueError("Child run verification failed")
+        stage_attempts: list[dict[str, Any]] = []
+        stage_clean = True
         for page_id, record in checkpoint.records.items():
             state = record["state"]
             if state == "pending":
@@ -1028,12 +1047,20 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
                     "http_status": None,
                     "cost_usd": result.get("usage", {}).get("cost_usd"),
                 }
+                stage_clean = False
                 job.update(
                     status="halted",
                     halt_reason="image_evidence_missing",
                     next_action="Inspect the image adapter: completed image calls require bound input evidence.",
                 )
+            if state != "completed":
+                stage_clean = False
             pages[page_id]["attempts"].append(attempt)
+            stage_attempts.append(attempt)
+        if cache is not None and stage["status"] == "completed" and stage_clean:
+            cache.put_verified_stage(
+                stage["stage_id"], child, stage["config_sha256"], stage_attempts
+            )
     if job["policy"].get("tiling"):
         stages = {stage["stage_id"]: stage for stage in job["stages"]}
         for page in pages.values():
@@ -1257,6 +1284,7 @@ def _plan_stage(
     *,
     retry: bool = False,
     tiles: dict | None = None,
+    initial_status: str = "planned",
 ) -> dict:
     # A job's first text batch keeps the plain name; a batch resumed after a
     # budget pause is named by its first page, like the per-page stages.
@@ -1284,8 +1312,7 @@ def _plan_stage(
         if len(numbers) != 1:
             raise ValueError("A tiled stage reads one page")
         options["tiles"] = tiles
-    config = copy.deepcopy(job["config"])
-    config.pop("processing", None)
+    config = {k: v for k, v in job["config"].items() if k != "processing"}
     config["taxonomy"] = {
         "page_types": {"prose": {"default_action": "transcribe_text", "prompt": profile["prompt"]}}
     }
@@ -1312,8 +1339,8 @@ def _plan_stage(
         "pages": numbers,
         "run_path": path,
         "config_path": config_path,
-        "config_sha256": file_digest(root / config_path),
-        "status": "planned",
+        "config_sha256": hashlib.sha256(encoded).hexdigest(),
+        "status": initial_status,
     }
     if tiles is not None:
         item["tiles"] = {
@@ -1427,7 +1454,10 @@ def _attempt_layout(root: Path, attempt: dict) -> dict:
 
 def _stage_plan(root: Path, stage: dict) -> dict:
     """A tiled stage's plan, from its hashed configuration."""
-    config = yaml.safe_load(_safe(root, stage["config_path"]).read_text(encoding="utf-8"))
+    config = yaml.load(
+        _safe(root, stage["config_path"]).read_text(encoding="utf-8"),
+        Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+    )
     plan = config["run"]["adapter_options"].get("tiles")
     if plan is None or plan_sha256(plan) != stage["tiles"]["plan_sha256"]:
         raise ValueError(f"The tile plan of {stage['stage_id']} changed")
@@ -1647,10 +1677,12 @@ def _run_concurrently(
             stage = next(stages, None)
             if stage is None:
                 return False
-            stage["status"] = "running"
-            _save(job, root)
+            if stage["status"] != "running":
+                stage["status"] = "running"
+                _save(job, root)
             _starting(job, stage)
-            running[pool.submit(_launch, root, source, stage, adapter_path)] = stage
+            ctx = copy_context()
+            running[pool.submit(ctx.run, _launch, root, source, stage, adapter_path)] = stage
             return True
 
         while len(running) < concurrent and start():
@@ -1682,8 +1714,9 @@ def _execute_stages(
     done: list[tuple[dict, Exception | None]] = []
     if concurrent == 1:
         for stage in stages:
-            stage["status"] = "running"
-            _save(job, root)
+            if stage["status"] != "running":
+                stage["status"] = "running"
+                _save(job, root)
             _starting(job, stage)
             error = _launch(root, source, stage, adapter_path)
             stage["status"] = "halted" if error else "completed"
@@ -1912,7 +1945,9 @@ def _planning(
     """Plan each group of a batch when it starts, noting it in `started`."""
     for numbers in batch:
         started.append(numbers)
-        yield _plan_stage(job, root, name, numbers, tiles=plans.get(numbers[0]))
+        yield _plan_stage(
+            job, root, name, numbers, tiles=plans.get(numbers[0]), initial_status="running"
+        )
 
 
 def _batching(job: dict, stage: str) -> tuple[int, int]:
@@ -1959,7 +1994,8 @@ def resume_job(
     """Continue a job where it stopped; `progress` is called as process() calls it."""
     token = _progress.set(progress)
     try:
-        return _resume_job(job_dir, adapter_path, raise_limits, trust_endpoints)
+        with session_cache():
+            return _resume_job(job_dir, adapter_path, raise_limits, trust_endpoints)
     finally:
         _progress.reset(token)
 

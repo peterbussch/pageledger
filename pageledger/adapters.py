@@ -1256,16 +1256,10 @@ _COVERS_PAGE = 0.9
 _TEXT_SHOWING = (b"Tj", b"TJ", b"'", b'"')
 
 
-def _pdf_page_reading(source: Path, page_number: int) -> tuple[str, dict | None]:
-    """A page's text layer, and why that layer is an earlier OCR of a scanned image (or None).
-
-    The evidence names each signal that fired: ``font`` (GlyphLessFont), ``invisible_text``
-    (most text drawn invisibly on a page with a page-sized image), ``text_under_image`` (most
-    text painted before an opaque page-sized image that hides it), ``producer`` (the
-    document's Producer or Creator names OCR software and the page has a page-sized image).
-    """
-    with source.open("rb") as handle, _reading_pdf(source) as open_pdf:
-        reader = open_pdf(handle)
+def _pdf_page_reading_from_reader(
+    reader: Any, source: Path, page_number: int
+) -> tuple[str, dict | None]:
+    with _reading_pdf(source):
         pages = reader.pages
         if not 1 <= page_number <= len(pages):
             raise ValueError(f"page_number {page_number} out of range for {source}")
@@ -1283,6 +1277,27 @@ def _pdf_page_reading(source: Path, page_number: int) -> tuple[str, dict | None]
         if not signals:
             return text, None
         return text, {"signals": signals, **({"producer": producer} if producer else {})}
+
+
+def _pdf_page_reading(source: Path, page_number: int) -> tuple[str, dict | None]:
+    """A page's text layer, and why that layer is an earlier OCR of a scanned image (or None).
+
+    The evidence names each signal that fired: ``font`` (GlyphLessFont), ``invisible_text``
+    (most text drawn invisibly on a page with a page-sized image), ``text_under_image`` (most
+    text painted before an opaque page-sized image that hides it), ``producer`` (the
+    document's Producer or Creator names OCR software and the page has a page-sized image).
+    """
+    from ._session_cache import current_session_cache
+
+    cache = current_session_cache()
+    if cache is not None:
+        with _reading_pdf(source) as open_pdf:
+            reader = cache.pdf_reader(source, open_pdf)
+        if reader is not None:
+            return _pdf_page_reading_from_reader(reader, source, page_number)
+    with source.open("rb") as handle, _reading_pdf(source) as open_pdf:
+        reader = open_pdf(handle)
+        return _pdf_page_reading_from_reader(reader, source, page_number)
 
 
 def _ocr_producer(reader: Any) -> str | None:

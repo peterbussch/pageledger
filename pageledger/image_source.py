@@ -173,6 +173,15 @@ def read_image_source(path: Path) -> ImageSource:
     They are read only when the record lists exactly the folder's images with
     their hashes, and the record is kept as context beside the images.
     """
+    from ._session_cache import current_session_cache
+
+    cache = current_session_cache()
+    if cache is not None:
+        return cache.image_source(path, _read_image_source_uncached)
+    return _read_image_source_uncached(path)
+
+
+def _read_image_source_uncached(path: Path) -> ImageSource:
     from .iiif import RECORD_DIR, RECORD_NAME
 
     if path.is_dir():
@@ -273,6 +282,11 @@ def source_identity(path: Path, kind: str | None) -> str:
     """The recorded identity of a source: its manifest hash for page images, else its bytes."""
     if kind == KIND:
         return read_image_source(path).sha256
+    from ._session_cache import current_session_cache
+
+    cache = current_session_cache()
+    if cache is not None:
+        return cache.file_sha256(path)
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
