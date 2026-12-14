@@ -53,3 +53,4 @@ rule 1 (sustained HTTP 401).** No text was staged or promoted.
 - To run the wave again: fix the route, then `PL_COMMIT=52ea4dc26564 bash
   scripts/colab/wave.sh bulk2 3 census-w1-01 ... census-w1-05` and
   `python3 scripts/colab/image_rung.py` (remove `pl-work/STOP_IMAGE_RUNG` first).
+- Superseded: `scripts/colab/image_rung.py` was retired with OmniRoute in 1804f31 (OmniRoute was stopped 2026-12-13 23:15 EST (04:15Z 2026-12-14)), so the `image_rung.py` command above no longer works.
