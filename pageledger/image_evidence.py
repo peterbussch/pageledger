@@ -427,12 +427,19 @@ def unaccounted_evidence(
         return [("evidence", "unrecorded")]
 
     def sent_for_unrecorded_page(entry: os.DirEntry[str]) -> bool:
-        return (
+        if not (
             bool(unrecorded_pages)
             and Path(entry.path).parent == directory
             and Path(entry.name).suffix.lower() in {".jpg", ".jpeg"}
             and entry.is_file(follow_symlinks=False)
-        )
+        ):
+            return False
+        try:
+            data = read_image_artifact(root, f"evidence/{entry.name}")
+            jpeg_dimensions(data)
+        except ValueError:
+            return False
+        return True
 
     found: list[tuple[str, str]] = []
     pending = [directory]

@@ -1684,6 +1684,11 @@ def build_document_report(
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Unsafe report root")
+    from .artifacts import json_text
+
+    # Normalize job's nested key order to match job.json on disk so every caller
+    # produces the exact same _document_text(report) bytes.
+    job = json.loads(json_text(job))
     fields = (
         "schema_version",
         "job_id",
@@ -1849,7 +1854,7 @@ def verify_document_report(root: Path) -> dict:
         if (root / name).is_symlink():
             raise ValueError("Unsafe derived report path")
     try:
-        text = (root / "document.json").read_text(encoding="utf-8")
+        text = (root / "document.json").read_bytes().decode("utf-8")
         report = json.loads(text)
         if text != _document_text(report):
             raise ValueError(

@@ -26,23 +26,32 @@ verify unchanged.
   artifact, which `align` and `replay` record again. `verify` checks
   `pageledger_version` agreement between `manifest.json` and `route-map.yml`,
   requires `artifact_sha256` whenever either or `alignment` names 0.10.1 or
-  later, and fails closed on derived mismatches when `pageledger_version` is
-  omitted. In runs without `artifact_sha256`, `verify` builds `cost.json`
-  again from the provenance and config (`cost_evidence_mismatch`), derives
-  text-bound quality metrics (`character_count`, `word_count`, `text_quality`,
-  `output_integrity`, and `embedded_text_comparison` arithmetic) from each
-  verified raw page (`quality_evidence_mismatch`), and in a resumable run
-  binds each provenance and quality line to its page's recovery record
-  (`recovery_record_mismatch`).
+  later, rejects symlinks on declared run artifacts and `.checkpoint/`, and
+  fails closed on derived mismatches when `pageledger_version` is omitted. In
+  runs without `artifact_sha256`, `verify` builds `cost.json` (including budget
+  `alerts`) again from provenance and config (`cost_evidence_mismatch`),
+  derives text-bound quality metrics and warnings (`character_count`,
+  `word_count`, `text_quality`, `output_integrity`, `warnings`, and
+  `embedded_text_comparison` arithmetic) from each verified raw page
+  (`quality_evidence_mismatch`), and in a resumable run binds `checkpoint.json`
+  and each page's recovery record (`recovery_record_mismatch`,
+  `checkpoint_invalid`). Derived JSON comparisons (`normalized/*.json`,
+  `document.json`, `cost.json`, `quality.jsonl`, `audit.json`, recovery
+  records, and `rerun-manifest.yml`) compare canonical JSON encodings rather
+  than Python `!=`, preventing `bool`/`int`/`float`/`-0.0` type confusion and
+  `document.json` key-order rewrites.
 - A file added to `evidence/` verified. Each file there must be an image a
   record names (`evidence_artifact_unreferenced`); a symbolic link fails
   (`evidence_path_invalid`). Hidden directories under `evidence/` fail and are
-  entered so symlinks or extra files inside them are caught too. Interrupted
-  stage runs refuse such files too.
-- A duplicate or spurious `run.log` entry (such as a `run_complete` summary
-  appended to a legacy run with extracted pages, or a second summary line)
-  could verify. `verify` now checks `run.log` status vocabulary, per-page
-  uniqueness, and at-most-one summary coherence across all run versions.
+  entered so symlinks or extra files inside them are caught too, and the
+  failed-request JPEG allowance checks valid JPEG framing rather than suffix
+  alone. Interrupted stage runs refuse such files too.
+- A duplicate, out-of-order, or incomplete `run.log` entry (such as a
+  `run_complete` summary appended to a legacy run with extracted pages, a
+  second summary line, an impossible `retry` entry, or a summary missing
+  counts) could verify. `verify` now checks `run.log` status vocabulary, retry
+  and alignment transitions, per-page uniqueness, and summary coherence across
+  all run versions.
 
 ### Limits
 

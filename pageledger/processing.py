@@ -31,7 +31,7 @@ from .adapters import (
     named_by_record,
     trusted_endpoints,
 )
-from .artifacts import ARTIFACT_DIRECTORIES, ARTIFACT_PATHS
+from .artifacts import ARTIFACT_DIRECTORIES, ARTIFACT_PATHS, json_text
 from .budget import BudgetExceededError
 from .checkpoint import (
     Checkpoint,
@@ -3255,19 +3255,31 @@ def _verify_job(job_dir: Path) -> dict:
         warnings = _location_warnings(job, root)
         before = [_derived(p) for p in job["pages"]]
         _refresh(job, root, materialize=False)
-        if before != [_derived(p) for p in job["pages"]]:
+        if json_text(before) != json_text([_derived(p) for p in job["pages"]]):
             raise ValueError("Job selections disagree with retained evidence")
-        from .document_report import build_document_report, verify_document_report
+        from .document_report import _document_text, build_document_report, verify_document_report
 
         report = verify_document_report(root)
         # Reports written before 0.5.1 have no format marker and must be
         # rebuilt with their original renderer for byte/evidence comparison.
         report_format = report.get("report_format")
-        if report != build_document_report(
+        expected_report = build_document_report(
             job,
             root,
             report_format=report_format,
             include_stage_accounting="stage_accounting" in report,
+        )
+        # 0.10.1+ jobs write document.json with canonical job key order, so exact byte
+        # comparison holds. Earlier jobs keep their original nested key order while still
+        # requiring exact canonical JSON values/types and top-level report key order.
+        has_stage_hashes = any("manifest_sha256" in stage for stage in job["stages"])
+        if has_stage_hashes:
+            if (root / "document.json").read_bytes().decode("utf-8") != _document_text(
+                expected_report
+            ):
+                raise ValueError("Document report differs from verified job evidence")
+        elif json_text(report) != json_text(expected_report) or list(report.keys()) != list(
+            expected_report.keys()
         ):
             raise ValueError("Document report differs from verified job evidence")
         result = {

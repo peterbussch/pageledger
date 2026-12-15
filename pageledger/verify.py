@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -30,7 +31,7 @@ from .artifacts import (
     render_audit_markdown,
     yaml_text,
 )
-from .budget import _build_cost_report, _round_cost
+from .budget import _build_cost_report, _new_budget_alerts, _round_cost
 from .config import PageLedgerConfig
 from .grading import grade_page
 from .image_evidence import (
@@ -50,12 +51,20 @@ from .image_source import (
 )
 from .policy import generative_page_ids, rebuild_policy_queues
 from .quality import (
+    _PROSE_ONLY_WARNINGS,
+    _REPEATED_TEXT_MIN_PAGES,
     _alphabetic_tokens,
     _content_coverage_metrics,
+    _declared_language_warnings,
+    _has_low_confidence_tail,
+    _misread_warnings,
+    _model_remarks,
     _output_integrity,
     _quality_text,
     _repetition_evidence,
     _text_quality_metrics,
+    _text_quality_warnings,
+    repeated_text_key,
 )
 from .replay import ReplayError, _validate_reproducibility_profile
 from .source_index import find_indexed
@@ -184,6 +193,29 @@ _SUMMARY_LOG_STATUSES = frozenset({"dry_run_complete", "run_complete"})
 _PAGE_LOG_STATUSES = frozenset(
     {"extracted", "budget_exceeded", "failed", "invalid_result", "retry"}
 )
+_ALIGNED_LOG_KEYS = frozenset({"schema_version", "timestamp", "level", "run_id", "status"})
+# Quality warnings whose rules have been invariant across all schema-0.1 releases.
+_CORE_QUALITY_WARNINGS = frozenset(
+    {
+        "empty_text",
+        "short_text",
+        "replacement_characters",
+        "control_characters",
+        "instruction_echo",
+        "output_inflation",
+        "low_confidence",
+        "suspicious_embedded_text_delta",
+    }
+)
+# Heuristic warnings whose thresholds were narrowed in 0.9.x to cut false positives.
+_LEGACY_HEURISTIC_WARNINGS = frozenset(
+    {
+        "split_words",
+        "labels_without_values",
+        "foreign_script_characters",
+        "suspicious_symbol_density",
+    }
+)
 # What grading adds to a quality line after the page's recovery record holds it.
 _GRADE_FIELDS = frozenset({"grade", "grade_basis", "grade_detail"})
 # The exact text PageLedger writes for each parsed artifact; see artifacts.py.
@@ -297,7 +329,7 @@ def verify_run(
             _add(errors, "manifest_missing", "No manifest.json found", artifact="manifest.json")
         return _report(root, errors, warnings, counts)
     try:
-        manifest_text = manifest_path.read_text(encoding="utf-8")
+        manifest_text = manifest_path.read_bytes().decode("utf-8")
         manifest = json.loads(manifest_text)
         if not isinstance(manifest, dict):
             raise ValueError("top level must be a mapping")
@@ -359,6 +391,14 @@ def verify_run(
                 artifact=key,
             )
             continue
+        if _has_symlink_component(root, relative):
+            _add(
+                errors,
+                "artifact_path_invalid",
+                f"Artifact path must not be a symbolic link: {relative}",
+                artifact=relative,
+            )
+            continue
         path = _safe_resolve(root / relative)
         if path is None:
             _add(
@@ -403,7 +443,7 @@ def verify_run(
             if key in _WRITTEN_FORMS:
                 _check_written_form(
                     relative,
-                    path.read_text(encoding="utf-8"),
+                    path.read_bytes().decode("utf-8"),
                     loaded[key],
                     _WRITTEN_FORMS[key],
                     errors,
@@ -533,7 +573,14 @@ def verify_run(
                 else:
                     declared_snapshot = root / "align-schema-snapshot.yml"
                     alignment_snapshot = _safe_resolve(declared_snapshot)
-                    if alignment_snapshot is None:
+                    if declared_snapshot.is_symlink():
+                        _add(
+                            errors,
+                            "alignment_schema_snapshot_invalid",
+                            "External alignment schema snapshot must not be a symbolic link",
+                            artifact=declared_snapshot.name,
+                        )
+                    elif alignment_snapshot is None:
                         _add(
                             errors,
                             "alignment_schema_snapshot_invalid",
@@ -739,7 +786,7 @@ def verify_run(
             provenance_only=sorted(set(provenance) - set(quality)),
             quality_only=sorted(set(quality) - set(provenance)),
         )
-    _check_recovery_records(root, provenance, quality, errors)
+    _check_recovery_records(root, manifest, route_pages, provenance, quality, errors)
 
     # Every run that records its PageLedger version records each page's source and route.
     versioned = isinstance(manifest.get("pageledger_version"), str)
@@ -1138,6 +1185,7 @@ def verify_run(
         _check_run_log(
             log_entries,
             manifest,
+            config if isinstance(config, dict) else None,
             summary,
             route_pages,
             provenance,
@@ -1289,7 +1337,7 @@ def _check_derived(
                 artifact=target,
                 page_id=page_id,
             )
-        elif normalized[page_id] != page:
+        elif not _same_json(normalized[page_id], page):
             differs(
                 _NORMALIZED_RULES_SINCE,
                 "normalized_evidence_mismatch",
@@ -1308,8 +1356,23 @@ def _check_derived(
                 page_id=page_id,
             )
     # Grades and queues follow the normalized pages the run's own rules give.
-    strict_alignment = written is not None and written >= _NORMALIZED_RULES_SINCE
+    strict_alignment = written is None or written >= _NORMALIZED_RULES_SINCE
     alignments = derived if strict_alignment else {**derived, **normalized}
+
+    repeated_keys: dict[str, str] = {}
+    for page_id, raw_file in verified_raw.items():
+        try:
+            key = repeated_text_key(raw_file.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeError):
+            key = None
+        if key is not None:
+            repeated_keys[page_id] = key
+    key_counts = Counter(repeated_keys.values())
+    repeated_pages = {
+        page_id
+        for page_id, key in repeated_keys.items()
+        if key_counts[key] >= _REPEATED_TEXT_MIN_PAGES
+    }
 
     run_writer = manifest.get("pageledger_version")
     for page_id, entry in quality.items():
@@ -1318,7 +1381,7 @@ def _check_derived(
         if isinstance(result, dict):
             adapter_warnings = result.get("warnings")
             recorded_warnings = entry.get("warnings")
-            if entry.get("confidence") != result.get("confidence") or not (
+            if not _same_json(entry.get("confidence"), result.get("confidence")) or not (
                 isinstance(adapter_warnings, list)
                 and isinstance(recorded_warnings, list)
                 and all(warning in recorded_warnings for warning in adapter_warnings)
@@ -1336,8 +1399,11 @@ def _check_derived(
             _check_quality_from_raw(
                 page_id,
                 entry,
-                result if isinstance(result, dict) else None,
+                prov if isinstance(prov, dict) else None,
                 verified_path,
+                manifest,
+                configuration,
+                page_id in repeated_pages,
                 run_writer,
                 errors,
                 warnings,
@@ -1360,7 +1426,7 @@ def _check_derived(
                 page_id=page_id,
             )
             continue
-        if any(entry.get(key) != value for key, value in expected.items()):
+        if any(not _same_json(entry.get(key), value) for key, value in expected.items()):
             differs(
                 _GRADE_RULES_SINCE,
                 "grade_evidence_mismatch",
@@ -1404,7 +1470,7 @@ def _check_derived(
         )
         return
     for name, queue in (("review_queue", review), ("quarantine_queue", quarantine)):
-        if audit[name] != queue:
+        if not _same_json(audit[name], queue):
             differs(
                 _QUEUE_RULES_SINCE,
                 "audit_queue_mismatch",
@@ -1414,24 +1480,62 @@ def _check_derived(
             )
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    """Compare two JSON-compatible values by canonical JSON encoding.
+
+    Unlike Python ``==``, this distinguishes ``True``/``1``/``1.0`` and
+    ``False``/``0``/``0.0``/``-0.0``.
+    """
+    try:
+        return json_text(left) == json_text(right)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    """True when ``relative`` (contained under ``root``) traverses or names a symlink."""
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    current = root
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def _check_run_log(
     log_entries: list[Any],
     manifest: dict[str, Any],
+    config: dict[str, Any] | None,
     summary: dict[str, Any],
     route_pages: dict[str, dict[str, Any]],
     provenance: dict[str, dict[str, Any]],
     artifact: str,
     errors: list[dict[str, Any]],
 ) -> None:
-    """Check run.log entry identities, statuses, uniqueness and summary coherence."""
+    """Check run.log entry identities, statuses, ordering, uniqueness and summary coherence."""
     run_id = manifest.get("run_id")
     schema_version = manifest.get("schema_version")
     execution_mode = manifest.get("execution_mode")
     expected_summary_status = "dry_run_complete" if execution_mode == "dry_run" else "run_complete"
+    max_retries = 0
+    if isinstance(config, dict):
+        try:
+            max_retries = PageLedgerConfig(
+                schema_version=str(schema_version), data=config
+            ).max_retries
+        except _DERIVATION_ERRORS:
+            max_retries = 0
+
     summary_lines: list[tuple[int, dict[str, Any]]] = []
+    aligned_lines: list[tuple[int, dict[str, Any]]] = []
     page_entries_seen = False
+    aligned_seen = False
     extracted_pages: set[str] = set()
     failed_pages: set[str] = set()
+    retry_attempts: dict[str, int] = {}
     budget_exceeded_count = 0
 
     for line_number, entry in enumerate(log_entries, start=1):
@@ -1453,11 +1557,17 @@ def _check_run_log(
                 line_number=line_number,
             )
             continue
+        if aligned_seen and status != "aligned":
+            _add(
+                errors,
+                "run_log_mismatch",
+                f"Run log contains {status!r} after an aligned entry",
+                artifact=artifact,
+                line_number=line_number,
+            )
         if status in _SUMMARY_LOG_STATUSES:
             summary_lines.append((line_number, entry))
-            if status != expected_summary_status or (
-                "execution_mode" in entry and entry.get("execution_mode") != execution_mode
-            ):
+            if status != expected_summary_status or entry.get("execution_mode") != execution_mode:
                 _add(
                     errors,
                     "run_log_mismatch",
@@ -1466,23 +1576,42 @@ def _check_run_log(
                     artifact=artifact,
                     line_number=line_number,
                 )
-            for field in ("pages_total", "pages_extracted", "pages_skipped", "pages_routed_review"):
-                if field in entry and field in summary and entry[field] != summary[field]:
+            required_counts = ["pages_total", "pages_extracted", "pages_skipped"]
+            if "pages_routed_review" in summary:
+                required_counts.append("pages_routed_review")
+            for field in required_counts:
+                if field not in entry or not _same_json(entry[field], summary.get(field)):
                     _add(
                         errors,
                         "run_log_mismatch",
-                        f"Run log summary {field} differs from manifest.summary",
+                        f"Run log summary {field} is missing or differs from manifest.summary",
                         artifact=artifact,
                         line_number=line_number,
-                        expected=summary[field],
-                        actual=entry[field],
+                        expected=summary.get(field),
+                        actual=entry.get(field),
                     )
         elif status == "aligned":
-            if manifest.get("alignment") is None:
+            aligned_seen = True
+            aligned_lines.append((line_number, entry))
+            alignment = manifest.get("alignment")
+            if not isinstance(alignment, dict):
                 _add(
                     errors,
                     "run_log_mismatch",
                     "Run log records alignment, but manifest.json has no alignment metadata",
+                    artifact=artifact,
+                    line_number=line_number,
+                )
+            elif (
+                set(entry) != _ALIGNED_LOG_KEYS
+                or entry.get("level") != "INFO"
+                or not isinstance(entry.get("timestamp"), str)
+                or not entry["timestamp"]
+            ):
+                _add(
+                    errors,
+                    "run_log_mismatch",
+                    "Run log aligned entry is malformed",
                     artifact=artifact,
                     line_number=line_number,
                 )
@@ -1498,7 +1627,47 @@ def _check_run_log(
                     line_number=line_number,
                 )
                 continue
-            if status == "extracted":
+            if status == "retry":
+                attempt = entry.get("attempt")
+                entry_max_retries = entry.get("max_retries")
+                prev_attempt = retry_attempts.get(page_id, 0)
+                if page_id in extracted_pages or page_id in failed_pages:
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log records retry after terminal outcome for {page_id}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                elif (
+                    type(attempt) is not int
+                    or not 1 <= attempt <= max_retries
+                    or attempt <= prev_attempt
+                ):
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log retry attempt {attempt!r} for {page_id} is invalid for "
+                        f"max_retries={max_retries}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                elif entry_max_retries is not None and (
+                    type(entry_max_retries) is not int or entry_max_retries != max_retries
+                ):
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log retry max_retries differs from config for {page_id}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                else:
+                    retry_attempts[page_id] = attempt
+            elif status == "extracted":
                 if page_id in extracted_pages:
                     _add(
                         errors,
@@ -1513,6 +1682,22 @@ def _check_run_log(
                         errors,
                         "run_log_mismatch",
                         f"Run log records extracted for {page_id}, which has no provenance entry",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                elif (
+                    page_id in retry_attempts
+                    and "attempt" in entry
+                    and (
+                        type(entry["attempt"]) is not int
+                        or entry["attempt"] <= retry_attempts[page_id]
+                    )
+                ):
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log extracted attempt does not advance past retries for {page_id}",
                         artifact=artifact,
                         line_number=line_number,
                         page_id=page_id,
@@ -1568,41 +1753,107 @@ def _check_run_log(
                 artifact=artifact,
                 line_number=line_number,
             )
+    if aligned_lines:
+        alignment = manifest.get("alignment")
+        if manifest.get("artifact_sha256") is None and len(aligned_lines) > 1:
+            for line_number, _ in aligned_lines[1:]:
+                _add(
+                    errors,
+                    "run_log_duplicate",
+                    "Run log contains duplicate aligned entries",
+                    artifact=artifact,
+                    line_number=line_number,
+                )
+        if isinstance(alignment, dict):
+            expected_at = alignment.get("aligned_at")
+            last_line, last_entry = aligned_lines[-1]
+            if isinstance(expected_at, str) and last_entry.get("timestamp") != expected_at:
+                _add(
+                    errors,
+                    "run_log_mismatch",
+                    "Last aligned entry in run.log does not match manifest.alignment.aligned_at",
+                    artifact=artifact,
+                    line_number=last_line,
+                )
+
+
+def _quality_candidates(raw_text: str, raw_format: Any) -> list[str]:
+    """Candidate quality texts runner.py could have measured for ``raw_text``.
+
+    A ``format="json"`` adapter may return either a string (written and measured
+    verbatim) or a structured dict/list (written via ``json.dumps(...,
+    ensure_ascii=False, allow_nan=False)`` and measured with ``sort_keys=True``).
+    """
+    candidates = [raw_text]
+    if raw_format == "json":
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            return candidates
+        if not isinstance(parsed, str):
+            try:
+                written = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+                sorted_text = _quality_text(parsed)
+            except (TypeError, ValueError):
+                return candidates
+            if raw_text == written and sorted_text != raw_text:
+                candidates.append(sorted_text)
+    return candidates
 
 
 def _check_quality_from_raw(
     page_id: str,
     entry: dict[str, Any],
-    result: dict[str, Any] | None,
+    prov: dict[str, Any] | None,
     raw_path: Path,
+    manifest: dict[str, Any],
+    configuration: PageLedgerConfig,
+    is_repeated: bool,
     run_writer: Any,
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
 ) -> None:
-    """Derive text-bound quality metrics from the verified raw reading and compare."""
+    """Derive text-bound quality metrics and warnings from the verified raw reading."""
+    result = prov.get("result") if isinstance(prov, dict) else None
+    extractor = prov.get("extractor") if isinstance(prov, dict) else None
+    run_written = _version(run_writer)
+
+    # Required quality-line schema fields must be present with expected container types.
+    if (
+        "text_quality" not in entry
+        or not isinstance(entry["text_quality"], dict)
+        or "embedded_text_comparison" not in entry
+        or (
+            entry["embedded_text_comparison"] is not None
+            and not isinstance(entry["embedded_text_comparison"], dict)
+        )
+        or not isinstance(entry.get("warnings"), list)
+        or not all(isinstance(item, str) for item in entry["warnings"])
+    ):
+        _add(
+            errors,
+            "quality_evidence_mismatch",
+            f"quality.jsonl for {page_id} is missing required schema fields or has wrong types",
+            artifact="quality.jsonl",
+            page_id=page_id,
+        )
+        return
+    if (run_written is None or run_written >= _QUALITY_INTEGRITY_SINCE) and (
+        "output_integrity" not in entry or not isinstance(entry["output_integrity"], dict)
+    ):
+        _add(
+            errors,
+            "quality_evidence_mismatch",
+            f"quality.jsonl for {page_id} is missing output_integrity",
+            artifact="quality.jsonl",
+            page_id=page_id,
+        )
+        return
+
     try:
         raw_text = raw_path.read_bytes().decode("utf-8")
         raw_format = result.get("format") if isinstance(result, dict) else None
-        if raw_format == "json":
-            try:
-                content: Any = json.loads(raw_text)
-            except ValueError:
-                content = raw_text
-        else:
-            content = raw_text
-        text = _quality_text(content)
-        character_count = len(text)
-        tokens = _alphabetic_tokens(text)
-        token_lengths = [len(token) for token in tokens]
-        word_count = len(token_lengths)
-        expected_tq = _text_quality_metrics(
-            text,
-            character_count=character_count,
-            token_lengths=token_lengths,
-        )
-        expected_tq.update(_content_coverage_metrics(text, tokens))
-        repetition_metrics, _ = _repetition_evidence(text)
-        expected_tq.update(repetition_metrics)
+        candidates = _quality_candidates(raw_text, raw_format)
     except (*_DERIVATION_ERRORS, OSError) as exc:
         _add(
             errors,
@@ -1613,99 +1864,213 @@ def _check_quality_from_raw(
         )
         return
 
-    if entry.get("character_count") != character_count:
-        _add(
-            errors,
-            "quality_evidence_mismatch",
-            f"quality.jsonl gives {page_id} character_count {entry.get('character_count')}, "
-            f"but its raw reading has {character_count}",
-            artifact="quality.jsonl",
-            page_id=page_id,
-            expected=character_count,
-            actual=entry.get("character_count"),
-        )
-    if entry.get("word_count") != word_count:
-        _differs(
-            run_writer,
-            _GRADE_RULES_SINCE,
-            errors,
-            warnings,
-            "quality_evidence_mismatch",
-            f"quality.jsonl gives {page_id} word_count {entry.get('word_count')}, "
-            f"but its raw reading has {word_count}",
-            artifact="quality.jsonl",
-            page_id=page_id,
-            expected=word_count,
-            actual=entry.get("word_count"),
-        )
-    recorded_tq = entry.get("text_quality")
-    run_written = _version(run_writer)
-    if isinstance(recorded_tq, dict):
+    adapter_warnings = (
+        list(result["warnings"])
+        if isinstance(result, dict) and isinstance(result.get("warnings"), list)
+        else []
+    )
+    raw_capabilities = extractor.get("capabilities") if isinstance(extractor, dict) else None
+    capabilities: list[Any] = raw_capabilities if isinstance(raw_capabilities, list) else []
+    is_rerun = manifest.get("parent_run_id") is not None
+    recorded_tq = entry["text_quality"]
+    recorded_oi = entry.get("output_integrity")
+    embedded = entry["embedded_text_comparison"]
+    recorded_warnings = entry["warnings"]
+
+    best_issues: list[tuple[bool, tuple[int, ...], str, dict[str, Any]]] | None = None
+    for text in candidates:
+        issues: list[tuple[bool, tuple[int, ...], str, dict[str, Any]]] = []
+        try:
+            character_count = len(text)
+            tokens = _alphabetic_tokens(text)
+            token_lengths = [len(token) for token in tokens]
+            word_count = len(token_lengths)
+            expected_tq = _text_quality_metrics(
+                text,
+                character_count=character_count,
+                token_lengths=token_lengths,
+            )
+            expected_tq.update(_content_coverage_metrics(text, tokens))
+            repetition_metrics, repetition_warnings = _repetition_evidence(text)
+            expected_tq.update(repetition_metrics)
+
+            parent_quality = None
+            if is_rerun and isinstance(recorded_oi, dict):
+                parent_cc = recorded_oi.get("parent_character_count")
+                if (
+                    isinstance(parent_cc, int)
+                    and not isinstance(parent_cc, bool)
+                    and parent_cc >= 0
+                ):
+                    parent_quality = {"character_count": parent_cc}
+            expected_oi, integrity_warnings = _output_integrity(text, parent_quality)
+
+            expected_warnings: list[str] = list(adapter_warnings)
+            if not any(character.isalnum() for character in text):
+                expected_warnings.append("empty_text")
+            elif character_count < 10:
+                expected_warnings.append("short_text")
+            shape_warnings = _text_quality_warnings(expected_tq, text) + _misread_warnings(text)
+            if raw_format in ALIGNABLE_FORMATS:
+                shape_warnings = [w for w in shape_warnings if w not in _PROSE_ONLY_WARNINGS]
+            expected_warnings.extend(shape_warnings)
+            expected_warnings.extend(repetition_warnings)
+            if configuration.language:
+                expected_warnings.extend(_declared_language_warnings(text, configuration.language))
+            if "generative" in capabilities:
+                expected_warnings.extend(_model_remarks(text))
+            expected_warnings.extend(integrity_warnings)
+            if _has_low_confidence_tail(entry.get("confidence_detail")):
+                expected_warnings.append("low_confidence")
+            if isinstance(embedded, dict):
+                embedded_chars = embedded.get("embedded_character_count")
+                if isinstance(embedded_chars, int) and not isinstance(embedded_chars, bool):
+                    ratio = (
+                        None if embedded_chars == 0 else round(character_count / embedded_chars, 4)
+                    )
+                    if embedded_chars > 0 and ratio is not None and (ratio < 0.5 or ratio > 1.8):
+                        expected_warnings.append("suspicious_embedded_text_delta")
+            expected_warnings = list(dict.fromkeys(expected_warnings))
+            if is_repeated and "repeated_page_text" not in expected_warnings:
+                expected_warnings.append("repeated_page_text")
+        except _DERIVATION_ERRORS as exc:
+            issues.append(
+                (
+                    True,
+                    (0,),
+                    f"Quality metrics for {page_id} cannot be derived from its raw reading: {exc}",
+                    {},
+                )
+            )
+            if best_issues is None or len(issues) < len(best_issues):
+                best_issues = issues
+            continue
+
+        if not _same_json(entry.get("character_count"), character_count):
+            issues.append(
+                (
+                    True,
+                    (0,),
+                    f"quality.jsonl gives {page_id} character_count "
+                    f"{entry.get('character_count')}, but its raw reading has {character_count}",
+                    {"expected": character_count, "actual": entry.get("character_count")},
+                )
+            )
+        if not _same_json(entry.get("word_count"), word_count):
+            issues.append(
+                (
+                    False,
+                    _GRADE_RULES_SINCE,
+                    f"quality.jsonl gives {page_id} word_count {entry.get('word_count')}, "
+                    f"but its raw reading has {word_count}",
+                    {"expected": word_count, "actual": entry.get("word_count")},
+                )
+            )
         if run_written is None or run_written >= _QUALITY_METRICS_SINCE:
-            tq_differs = recorded_tq != expected_tq
+            tq_differs = not _same_json(recorded_tq, expected_tq)
         else:
             tq_differs = any(
-                recorded_tq[key] != expected_tq[key] for key in recorded_tq if key in expected_tq
+                not _same_json(recorded_tq[key], expected_tq[key])
+                for key in recorded_tq
+                if key in expected_tq
             )
         if tq_differs:
-            _differs(
-                run_writer,
-                _QUALITY_METRICS_SINCE,
-                errors,
-                warnings,
-                "quality_evidence_mismatch",
-                f"quality.jsonl text_quality for {page_id} does not match its raw reading",
-                artifact="quality.jsonl",
-                page_id=page_id,
-            )
-    elif "text_quality" in entry and recorded_tq is not None:
-        _add(
-            errors,
-            "quality_evidence_mismatch",
-            f"quality.jsonl text_quality for {page_id} must be a mapping",
-            artifact="quality.jsonl",
-            page_id=page_id,
-        )
-    recorded_oi = entry.get("output_integrity")
-    if isinstance(recorded_oi, dict):
-        parent_cc = recorded_oi.get("parent_character_count")
-        parent_quality = (
-            {"character_count": parent_cc}
-            if isinstance(parent_cc, int) and not isinstance(parent_cc, bool) and parent_cc >= 0
-            else None
-        )
-        expected_oi, _ = _output_integrity(text, parent_quality)
-        if recorded_oi != expected_oi:
-            _differs(
-                run_writer,
-                _QUALITY_INTEGRITY_SINCE,
-                errors,
-                warnings,
-                "quality_evidence_mismatch",
-                f"quality.jsonl output_integrity for {page_id} does not match its raw reading",
-                artifact="quality.jsonl",
-                page_id=page_id,
-            )
-    embedded = entry.get("embedded_text_comparison")
-    if isinstance(embedded, dict):
-        embedded_chars = embedded.get("embedded_character_count")
-        if isinstance(embedded_chars, int) and not isinstance(embedded_chars, bool):
-            expected_delta = character_count - embedded_chars
-            expected_ratio = (
-                None if embedded_chars == 0 else round(character_count / embedded_chars, 4)
-            )
-            if (
-                embedded.get("character_delta") != expected_delta
-                or embedded.get("character_ratio") != expected_ratio
-            ):
-                _add(
-                    errors,
-                    "quality_evidence_mismatch",
-                    f"quality.jsonl embedded_text_comparison for {page_id} is inconsistent "
-                    "with character_count",
-                    artifact="quality.jsonl",
-                    page_id=page_id,
+            issues.append(
+                (
+                    False,
+                    _QUALITY_METRICS_SINCE,
+                    f"quality.jsonl text_quality for {page_id} does not match its raw reading",
+                    {},
                 )
+            )
+        if isinstance(recorded_oi, dict) and not _same_json(recorded_oi, expected_oi):
+            issues.append(
+                (
+                    False,
+                    _QUALITY_INTEGRITY_SINCE,
+                    f"quality.jsonl output_integrity for {page_id} does not match its raw reading",
+                    {},
+                )
+            )
+        if isinstance(embedded, dict):
+            embedded_chars = embedded.get("embedded_character_count")
+            if isinstance(embedded_chars, int) and not isinstance(embedded_chars, bool):
+                expected_delta = character_count - embedded_chars
+                expected_ratio = (
+                    None if embedded_chars == 0 else round(character_count / embedded_chars, 4)
+                )
+                if not _same_json(
+                    embedded.get("character_delta"), expected_delta
+                ) or not _same_json(embedded.get("character_ratio"), expected_ratio):
+                    issues.append(
+                        (
+                            True,
+                            (0,),
+                            f"quality.jsonl embedded_text_comparison for {page_id} is "
+                            "inconsistent with character_count",
+                            {},
+                        )
+                    )
+        if not _same_json(recorded_warnings, expected_warnings):
+            if run_written is None or run_written >= _QUALITY_METRICS_SINCE:
+                issues.append(
+                    (
+                        True,
+                        (0,),
+                        f"quality.jsonl warnings for {page_id} do not match its raw reading",
+                        {"expected": expected_warnings, "actual": recorded_warnings},
+                    )
+                )
+            else:
+                expected_set = set(expected_warnings)
+                recorded_set = set(recorded_warnings)
+                core_diff = (expected_set ^ recorded_set) & _CORE_QUALITY_WARNINGS
+                forged = recorded_set - expected_set - _LEGACY_HEURISTIC_WARNINGS
+                if core_diff or forged or len(recorded_warnings) != len(recorded_set):
+                    issues.append(
+                        (
+                            True,
+                            (0,),
+                            f"quality.jsonl warnings for {page_id} do not match its raw reading",
+                            {"expected": expected_warnings, "actual": recorded_warnings},
+                        )
+                    )
+                else:
+                    issues.append(
+                        (
+                            False,
+                            _QUALITY_METRICS_SINCE,
+                            f"quality.jsonl warnings for {page_id} differ from current heuristics",
+                            {"expected": expected_warnings, "actual": recorded_warnings},
+                        )
+                    )
+        if not issues:
+            return
+        if best_issues is None or len(issues) < len(best_issues):
+            best_issues = issues
+
+    for unconditional, since, message, details in best_issues or []:
+        if unconditional:
+            _add(
+                errors,
+                "quality_evidence_mismatch",
+                message,
+                artifact="quality.jsonl",
+                page_id=page_id,
+                **details,
+            )
+        else:
+            _differs(
+                run_writer,
+                since,
+                errors,
+                warnings,
+                "quality_evidence_mismatch",
+                message,
+                artifact="quality.jsonl",
+                page_id=page_id,
+                **details,
+            )
 
 
 def _differs(
@@ -1829,11 +2194,13 @@ def _check_artifact_hashes(
 
 def _check_recovery_records(
     root: Path,
+    manifest: dict[str, Any],
+    route_pages: dict[str, dict[str, Any]],
     provenance: dict[str, dict[str, Any]],
     quality: dict[str, dict[str, Any]],
     errors: list[dict[str, Any]],
 ) -> None:
-    """In a resumable run, bind each provenance and quality line to its page's record.
+    """In a resumable run, bind checkpoint.json and each page's recovery record.
 
     Each completed page's recovery record holds, under its own SHA-256 envelope, the
     provenance and quality lines the run wrote for it. Grading later adds the grade
@@ -1843,24 +2210,93 @@ def _check_recovery_records(
     """
     from .checkpoint import read_record
 
-    pages_dir = root / ".checkpoint" / "pages"
-    if not (root / "checkpoint.json").exists() and not pages_dir.exists():
+    cp_file = root / "checkpoint.json"
+    cp_dir = root / ".checkpoint"
+    pages_dir = cp_dir / "pages"
+    if not (
+        cp_file.exists()
+        or cp_file.is_symlink()
+        or cp_dir.exists()
+        or cp_dir.is_symlink()
+        or pages_dir.exists()
+        or pages_dir.is_symlink()
+    ):
         return
     records: dict[str, dict[str, Any]] = {}
     try:
-        read_record(root / "checkpoint.json")
-        if pages_dir.is_symlink() or not pages_dir.is_dir():
+        if cp_file.is_symlink() or cp_dir.is_symlink() or pages_dir.is_symlink():
+            raise ValueError("Recovery records must not be symbolic links")
+        cp_job = read_record(cp_file)
+        if not isinstance(cp_job, dict):
+            raise ValueError("checkpoint.json payload must be a mapping")
+        run_id = manifest.get("run_id")
+        config_sha = (
+            manifest["config"].get("sha256") if isinstance(manifest.get("config"), dict) else None
+        )
+        cp_docs = cp_job.get("documents")
+        cp_page_ids = (
+            {
+                page["page_id"]
+                for doc in cp_docs
+                if isinstance(doc, dict) and isinstance(doc.get("pages"), list)
+                for page in doc["pages"]
+                if isinstance(page, dict) and isinstance(page.get("page_id"), str)
+            }
+            if isinstance(cp_docs, list)
+            else None
+        )
+        if (
+            cp_job.get("run_id") != run_id
+            or cp_job.get("config_sha256") != config_sha
+            or cp_page_ids != set(route_pages)
+        ):
+            raise ValueError("checkpoint.json disagrees with manifest.json or route-map.yml")
+        if not cp_dir.is_dir() or not pages_dir.is_dir():
             raise ValueError("Recovery page records are missing or unsafe")
+        for cp_entry in sorted(cp_dir.iterdir()):
+            if cp_entry.is_symlink() or cp_entry.name != "pages":
+                raise ValueError(f"Unexpected entry in .checkpoint/: {cp_entry.name}")
+        expected_names = {f"{page_id}.json" for page_id in route_pages}
+        actual_names: set[str] = set()
         for path in sorted(pages_dir.iterdir()):
-            if not path.name.startswith("."):
-                records[path.stem] = read_record(path)
+            if path.is_symlink() or path.is_dir():
+                raise ValueError(f"Unsafe entry in .checkpoint/pages/: {path.name}")
+            if path.name.startswith(".") and path.is_file():
+                continue
+            actual_names.add(path.name)
+            if path.suffix != ".json":
+                raise ValueError(f"Unexpected non-JSON file in .checkpoint/pages/: {path.name}")
+            record = read_record(path)
+            if (
+                not isinstance(record, dict)
+                or record.get("run_id") != run_id
+                or record.get("page_id") != path.stem
+            ):
+                raise ValueError(f"Recovery page record {path.name} has mismatched identity")
+            records[path.stem] = record
+        if actual_names != expected_names:
+            raise ValueError("Recovery page inventory disagrees with route-map.yml")
     except (OSError, ValueError) as exc:
         _add(errors, "checkpoint_invalid", str(exc), artifact="checkpoint.json")
         return
+    for page_id, record in records.items():
+        if page_id not in provenance and record.get("state") == "completed":
+            _add(
+                errors,
+                "recovery_record_mismatch",
+                f"{page_id} has a completed recovery record but no provenance entry",
+                artifact=".checkpoint/pages",
+                page_id=page_id,
+            )
     for page_id, entry in provenance.items():
-        record = records.get(page_id)
-        completion = record.get("completion") if isinstance(record, dict) else None
-        if not isinstance(completion, dict) or not isinstance(completion.get("quality"), dict):
+        page_record = records.get(page_id)
+        completion = page_record.get("completion") if isinstance(page_record, dict) else None
+        if (
+            not isinstance(page_record, dict)
+            or page_record.get("state") != "completed"
+            or not isinstance(completion, dict)
+            or not isinstance(completion.get("quality"), dict)
+        ):
             _add(
                 errors,
                 "recovery_record_mismatch",
@@ -1869,7 +2305,7 @@ def _check_recovery_records(
                 page_id=page_id,
             )
             continue
-        if completion.get("provenance") != entry:
+        if not _same_json(completion.get("provenance"), entry):
             _add(
                 errors,
                 "recovery_record_mismatch",
@@ -1883,9 +2319,11 @@ def _check_recovery_records(
         written = completion["quality"]
         ungraded = {key: value for key, value in line.items() if key not in _GRADE_FIELDS}
         kept = written.get("warnings")
-        if isinstance(kept, list) and ungraded.get("warnings") == [*kept, "repeated_page_text"]:
+        if isinstance(kept, list) and _same_json(
+            ungraded.get("warnings"), [*kept, "repeated_page_text"]
+        ):
             ungraded["warnings"] = kept
-        if ungraded != written:
+        if not _same_json(ungraded, written):
             _add(
                 errors,
                 "recovery_record_mismatch",
@@ -1905,45 +2343,59 @@ def _check_cost_derived(
 ) -> None:
     """Build cost.json again from the run's provenance and config, as the run did.
 
-    Every total in it is a sum over provenance lines, priced by the config snapshot;
-    only the budget alerts, stamped as the run crossed each threshold, are taken as
-    recorded.
+    Every total and budget alert in it is derived from provenance lines in order,
+    priced and thresholded by the config snapshot.
     """
     entries = list(provenance.values())
     try:
+        configuration = PageLedgerConfig(
+            schema_version=str(manifest.get("schema_version")), data=config
+        )
         usage_entries = [entry["usage"] for entry in entries]
         seconds = [
             entry["extraction_seconds"]
             for entry in entries
             if entry.get("extraction_seconds") is not None
         ]
-        tokens_total = sum(
-            usage["tokens"] for usage in usage_entries if isinstance(usage.get("tokens"), int)
-        )
-        estimated, partial, bases = 0.0, False, set()
+        running_pages, running_tokens, estimated, partial, bases = 0, 0, 0.0, False, set()
+        alerted_units: set[str] = set()
+        derived_alerts: list[dict[str, Any]] = []
         for entry in entries:
+            usage = entry["usage"]
+            running_pages += int(usage["pages"])
+            if isinstance(usage.get("tokens"), int) and not isinstance(usage.get("tokens"), bool):
+                running_tokens += usage["tokens"]
             page_cost = entry["cost"]["usd"]
             if page_cost is None:
                 partial = True
             else:
                 bases.add(entry["cost"]["basis"])
                 estimated = _round_cost(estimated + page_cost)
+            new_alerts = _new_budget_alerts(
+                config=configuration,
+                page_id=entry["page_id"],
+                timestamp=entry["timestamp"],
+                pages_total=running_pages,
+                tokens_total=running_tokens,
+                estimated_cost_usd=estimated,
+                alerted_units=alerted_units,
+            )
+            derived_alerts.extend(new_alerts)
+            alerted_units.update(str(alert["unit"]) for alert in new_alerts)
         expected = _build_cost_report(
             schema_version=str(manifest.get("schema_version")),
             run_id=str(manifest.get("run_id")),
             execution_mode=str(manifest.get("execution_mode")),
-            config=PageLedgerConfig(
-                schema_version=str(manifest.get("schema_version")), data=config
-            ),
-            pages_extracted=sum(int(usage["pages"]) for usage in usage_entries),
-            tokens_total=tokens_total,
+            config=configuration,
+            pages_extracted=running_pages,
+            tokens_total=running_tokens,
             usage_entries=usage_entries,
             estimated_cost_usd=estimated,
             cost_is_partial=partial,
             cost_bases=bases,
             extraction_seconds_values=seconds,
             provenance_entries=entries,
-            budget_alerts=cost.get("alerts"),
+            budget_alerts=derived_alerts or None,
         )
     except _DERIVATION_ERRORS as exc:
         _differs(
@@ -1960,7 +2412,9 @@ def _check_cost_derived(
     differing = sorted(
         key
         for key in expected.keys() | cost.keys()
-        if expected.get(key, absent) != cost.get(key, absent)
+        if (key not in expected)
+        or (key not in cost)
+        or not _same_json(expected.get(key, absent), cost.get(key, absent))
     )
     if differing:
         if any(key in cost for key in differing):
@@ -2179,7 +2633,7 @@ def _check_rerun_plan(
         "items",
         "escalation",
     )
-    differing = [field for field in fields if rerun.get(field) != expected.get(field)]
+    differing = [field for field in fields if not _same_json(rerun.get(field), expected.get(field))]
     if differing:
         _add(
             errors,
@@ -2964,7 +3418,7 @@ def _check_normalized(
             continue
         counts["normalized_pages"] += 1
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_bytes().decode("utf-8")
             entry = json.loads(text)
             if not isinstance(entry, dict):
                 raise ValueError("top level must be a mapping")

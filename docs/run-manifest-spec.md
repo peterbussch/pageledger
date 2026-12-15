@@ -431,9 +431,9 @@ canonical signal that PageLedger finished writing every artifact it points to;
   second YAML document or a blank JSONL line. This holds for runs of every
   version. From 0.10.1, `artifact_sha256` also binds each file's values.
 - **cost.json is derived.** `verify` builds it again from the provenance lines
-  and the config snapshot and fails a run written by 0.5 or later whose
-  `cost.json` differs (`cost_evidence_mismatch`). Only budget `alerts` are taken
-  as recorded.
+  and the config snapshot — including `alerts` — and fails a run written by 0.5
+  or later (or with an omitted version) whose `cost.json` differs
+  (`cost_evidence_mismatch`).
 - **Output directory is empty-or-new before extraction starts.** The runner
   rejects non-empty directories at preflight, so a partial run never contaminates
   a prior run's artifacts.

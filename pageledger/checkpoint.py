@@ -388,9 +388,19 @@ class Checkpoint:
             ] != sorted(numbers):
                 raise ValueError("Recovery plan has missing or unexpected spread pages")
         pages_dir = self.root / ".checkpoint" / "pages"
-        if pages_dir.is_symlink() or pages_dir.parent.is_symlink() or not pages_dir.is_dir():
+        cp_dir = self.root / ".checkpoint"
+        if cp_dir.is_symlink() or pages_dir.is_symlink() or not pages_dir.is_dir():
             raise ValueError("Missing or unsafe recovery inventory")
-        actual = {p.name for p in pages_dir.iterdir() if not p.name.startswith(".")}
+        for cp_entry in cp_dir.iterdir():
+            if cp_entry.is_symlink() or cp_entry.name != "pages":
+                raise ValueError("Unexpected recovery checkpoint artifact")
+        actual: set[str] = set()
+        for entry in pages_dir.iterdir():
+            if entry.is_symlink() or entry.is_dir():
+                raise ValueError("Unsafe recovery page receipt path")
+            if entry.name.startswith(".") and entry.is_file():
+                continue
+            actual.add(entry.name)
         if actual != {f"{page_id}.json" for page_id in expected}:
             raise ValueError("Recovery page inventory mismatch: missing or unexpected receipt")
         raw_expected: set[str] = set()
@@ -502,7 +512,7 @@ class Checkpoint:
                             normalized.is_symlink()
                             or not normalized.is_file()
                             or alignment is None
-                            or json.loads(normalized.read_text(encoding="utf-8")) != alignment
+                            or normalized.read_bytes().decode("utf-8") != json_text(alignment)
                         ):
                             raise ValueError("Normalized response evidence changed")
                         normalized_expected.add(normalized.name)
@@ -534,7 +544,7 @@ class Checkpoint:
                         normalized = self.root / "normalized" / f"{page_id}.json"
                         if normalized.is_symlink() or not normalized.is_file():
                             raise ValueError("Missing or unsafe normalized completion")
-                        if json.loads(normalized.read_text(encoding="utf-8")) != alignment:
+                        if normalized.read_bytes().decode("utf-8") != json_text(alignment):
                             raise ValueError("Normalized completion changed")
                         normalized_expected.add(normalized.name)
             self.records[page_id] = record
@@ -555,10 +565,14 @@ class Checkpoint:
             # empty directories, and every expected file was already checked above.
             if path.is_symlink() or (path.exists() and not path.is_dir()):
                 raise ValueError("Unsafe recovery output directory")
-            if path.is_dir() and any(
-                p.name not in allowed and not p.name.startswith(".") for p in path.iterdir()
-            ):
-                raise ValueError("Unexpected recovery output artifact")
+            if path.is_dir():
+                for entry in path.iterdir():
+                    if entry.is_symlink() or entry.is_dir():
+                        raise ValueError("Unsafe recovery output artifact")
+                    if entry.name.startswith(".") and entry.is_file():
+                        continue
+                    if entry.name not in allowed:
+                        raise ValueError("Unexpected recovery output artifact")
         self._check_evidence_inventory()
         if sources:
             self.check_sources()
@@ -595,11 +609,17 @@ class Checkpoint:
         named: set[str] = set()
         unrecorded: set[str] = set()
         for page_id, record in self.records.items():
+            has_partial_evidence = False
             for key in ("result", "partial_result"):
                 saved = record.get(key)
                 if isinstance(saved, dict):
-                    named |= evidence_artifacts(saved.get("input_evidence"))
-            if record["state"] in {"started", "outcome_unknown", "failed"}:
+                    artifacts = evidence_artifacts(saved.get("input_evidence"))
+                    named |= artifacts
+                    if key == "partial_result" and artifacts:
+                        has_partial_evidence = True
+            if record["state"] in {"started", "outcome_unknown"} or (
+                record["state"] == "failed" and not has_partial_evidence
+            ):
                 unrecorded.add(page_id)
         try:
             found = unaccounted_evidence(self.root, named, unrecorded)
