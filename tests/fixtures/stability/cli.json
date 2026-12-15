@@ -585,6 +585,11 @@
           "required": false,
           "takes_value": true
         },
+        "--retry-failed": {
+          "choices": null,
+          "required": false,
+          "takes_value": false
+        },
         "--trust-endpoint": {
           "choices": null,
           "required": false,

@@ -6,6 +6,9 @@ import hashlib
 import math
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -14,6 +17,9 @@ from .layout import _json_value
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_IMAGE_METADATA: ContextVar[dict[str, tuple[int, str, tuple[int, int]]] | None] = ContextVar(
+    "pageledger_verified_image_metadata", default=None
+)
 _FIELDS = {
     "schema_version",
     "kind",
@@ -37,6 +43,15 @@ _FIELDS = {
 
 def _invalid(message: str) -> ValueError:
     return ValueError(f"Image evidence invalid: {message}")
+
+
+@contextmanager
+def _use_image_metadata(metadata: dict[str, tuple[int, str, tuple[int, int]]]) -> Iterator[None]:
+    token = _IMAGE_METADATA.set(metadata)
+    try:
+        yield
+    finally:
+        _IMAGE_METADATA.reset(token)
 
 
 def _nonempty(value: Any) -> bool:
@@ -333,10 +348,20 @@ def validate_input_evidence(
 
 
 def _check_bytes(image: dict[str, Any], root: Path, label: str) -> None:
-    data = read_image_artifact(root, image["artifact"])
-    if len(data) != image["bytes"] or hashlib.sha256(data).hexdigest() != image["sha256"]:
-        raise _invalid(f"{label}artifact bytes or SHA-256 changed")
-    if jpeg_dimensions(data) != (image["width"], image["height"]):
+    metadata = _IMAGE_METADATA.get()
+    checked = metadata.get(str(root / image["artifact"])) if metadata is not None else None
+    if checked is None:
+        data = read_image_artifact(root, image["artifact"])
+        size = len(data)
+        sha256 = hashlib.sha256(data).hexdigest()
+        if size != image["bytes"] or sha256 != image["sha256"]:
+            raise _invalid(f"{label}artifact bytes or SHA-256 changed")
+        dimensions = jpeg_dimensions(data)
+    else:
+        size, sha256, dimensions = checked
+        if size != image["bytes"] or sha256 != image["sha256"]:
+            raise _invalid(f"{label}artifact bytes or SHA-256 changed")
+    if dimensions != (image["width"], image["height"]):
         raise _invalid(f"{label}JPEG dimensions differ from descriptor")
 
 

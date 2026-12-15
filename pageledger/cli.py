@@ -726,6 +726,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Raise a processing limit of a document job paused by it, e.g. max_attempt_pages=50",
     )
     resume_parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Retry halted document-job pages with a recorded adapter failure",
+    )
+    resume_parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Print the result as JSON"
     )
 
@@ -1587,13 +1592,15 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                 args.run_dir,
                 adapter_path=args.adapter_path,
                 raise_limits=raised,
+                retry_failed=args.retry_failed,
                 progress=progress,
                 trust_endpoints=args.trust_endpoint,
             )
         finally:
             progress.clear()
-    elif raised:
-        raise ValueError("--raise-limit applies to document jobs made by pageledger process")
+    elif raised or args.retry_failed:
+        option = "--raise-limit" if raised else "--retry-failed"
+        raise ValueError(f"{option} applies to document jobs made by pageledger process")
     else:
         result = resume(
             args.run_dir, adapter_path=args.adapter_path, trust_endpoints=args.trust_endpoint

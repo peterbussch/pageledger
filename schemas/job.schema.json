@@ -974,7 +974,16 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "policy": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "start_stage": {
+              "description": "Where selected pages begin. Absent for the default local_text start; image starts directly at the image reader.",
+              "enum": [
+                "local_text",
+                "image"
+              ]
+            }
+          }
         },
         "lexicon": {
           "description": "Identity of the lexicon the rough trigger and contest used. Present only when the job configures one.",

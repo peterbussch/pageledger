@@ -120,6 +120,15 @@ keeps two copies of one job from both paying for the same pages.
 `verify`, `inspect`, `export`, `review` and
 `adjudicate` work wherever the job is (see [moved jobs](#moved-and-copied-jobs)).
 
+`resume` retries unread image-stage `MODEL_AUTH` failures automatically, as
+before. It does not automatically repeat other halted adapter failures. Pass
+`--retry-failed` to retry the latest halted attempt for each affected page when
+the attempt records an `AdapterFailure`. This is an explicit new request: the
+failed run, checkpoint and raw evidence remain unchanged, and the retry is a new
+attempt beside them. After the retry, pages that had not yet reached a stage
+continue. If the retry is blocked by a budget, raise that limit and run
+`resume --retry-failed` again.
+
 Job recovery checks retained attempts before scheduling pending work. Saved
 responses are reused. An interrupted built-in local stage is retried once in
 a separate retained child run, only for its unfinished pages. Paid or custom
@@ -153,8 +162,31 @@ and page images; set `local_ocr: null` for no OCR. `local_text` cannot be
 `null`. Set any other stage to `null`, or leave it out, to disable it.
 Image stages are disabled until configured with
 `processing.limits.max_image_pages`. An image stage requires an enabled local
-OCR stage; a second opinion requires an image stage. Invalid combinations fail
-before creating a job.
+OCR stage unless `start_stage: image`; a second opinion requires an image stage.
+Invalid combinations fail before creating a job.
+
+For a document read directly by an image model, set
+`processing.start_stage: image`. This requires `processing.image` and a positive
+`processing.limits.max_image_pages`, and omits the `local_text` and `local_ocr`
+attempts entirely. Remove settings for skipped stages; they cannot be used by
+this job. The default is `local_text`, and writing that default explicitly
+keeps the existing policy and attempt plan. Image-first jobs do not support
+`second_opinion`, escalation triggers beyond `hold`, or `contest`, which need
+earlier readings or a later-stage trigger.
+
+```yaml
+processing:
+  start_stage: image
+  image:
+    adapter: vision
+    adapter_options:
+      base_url: https://gateway.example.org/v1
+      model: YOUR_HOSTED_MODEL
+      env_key: GATEWAY_API_KEY
+      allow_remote: true
+  limits:
+    max_image_pages: 100
+```
 
 The local text pass caches document extraction and retains one response per
 selected source page. Pages with structural or explicit defect evidence can
@@ -947,11 +979,15 @@ compare the tiled reading with the literal one in each reading's own order: use
 | Field | Enforcement |
 |---|---|
 | `max_attempt_pages` | Counts attempts, not unique pages: every attempted source page at every stage counts, including failed/uncertain attempts. A local batch larger than the remaining allowance is cut to fit; the job then pauses. At process start, PageLedger prints the maximum possible attempts for the selected pages and configured stages when that projection exceeds this limit. |
-| `max_image_pages` | Required when image processing is enabled; 0 pauses the job before the first image call.  Counts both image and second-opinion attempts; checked before every call. |
+| `max_image_pages` | Required when image processing is enabled; 0 pauses before the first call except image-first jobs, which require a positive value. Counts image and second-opinion attempts; checked before every call. |
 | `max_local_image_pages` | Required when a `local_image` stage is configured, and accepted only then; 0 pauses the job before that stage's first call. Counts that stage's attempts; checked before every call. |
 | `max_image_requests` | Required positive limit when `processing.tiling` is configured, and accepted only then. Counts the requests the `image` and `second_opinion` stages send: one per tile of a page read in tiles, one per other page. Checked before every page against the tiles planned for it. `usage.image_requests` in `job.json` holds the count. |
 | `max_tokens` | Accumulates reported usage across stages. Stops at the cap before new work and after a response crosses it. A response can exceed the remaining amount; this is not a provider billing ceiling. Unknown paid token usage prevents another image attempt when this cap is configured. |
 | `max_cost_usd` | Accumulates reported dollar charges. Stops at the cap before new work and after a response crosses it. Unknown paid cost stops another image attempt. The first charge can be unknown or exceed the remaining amount; use a provider-side spending limit for a hard monetary ceiling. |
+
+A job pauses when a limit blocks at least one selected page that still needs a
+stage. If the last selected page finishes exactly at the limit, the job is
+`completed`.
 
 A job that reaches `max_attempt_pages`, `max_image_pages`, `max_local_image_pages`,
 `max_image_requests`, `max_tokens` or `max_cost_usd` ends with status `paused_budget`, keeping everything it has
@@ -1018,8 +1054,9 @@ checked against usage measured after each page.
 
 ## Failed remote reads
 
-A remote reader's page that fails with `MODEL_TIMEOUT`, `MODEL_HTTP_ERROR`,
-`MODEL_NETWORK_ERROR` or `MODEL_UNAVAILABLE` without reading anything is
+A remote reader's page that fails with `MODEL_EMPTY_RESPONSE`, `MODEL_TIMEOUT`,
+`MODEL_HTTP_ERROR`, `MODEL_NETWORK_ERROR`, `MODEL_RATE_LIMIT` or
+`MODEL_UNAVAILABLE` without reading anything is
 requested once more as a retry attempt (`image-0159-retry-1`), whether or not
 the job uses `batch`; the retry counts against `max_image_pages`. When the
 limit leaves no room for the retry, the job pauses with the retry still owed,

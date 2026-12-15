@@ -7,8 +7,10 @@ import functools
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
+import stat
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -21,7 +23,7 @@ from uuid import uuid4
 import yaml
 
 from . import adjudication, corrections, processing_policy, runner
-from ._session_cache import current_session_cache, session_cache
+from ._session_cache import current_session_cache, session_cache, without_session_cache
 from .adapters import (
     PageLedgerDiagnostic,
     check_recorded_names,
@@ -41,7 +43,7 @@ from .classifier import classify_signals, merge_classify_thresholds, structural_
 from .comparison import compare_texts
 from .config import load_config
 from .contest import contest as contest_spans
-from .image_evidence import validate_tile_text
+from .image_evidence import _use_image_metadata, validate_tile_text
 from .image_source import (
     KIND,
     manifest_changes,
@@ -63,7 +65,12 @@ from .review_sheet import _corrected as review_sheet_corrected
 from .review_sheet import read_review_decisions, read_review_sheet, write_review_sheet
 from .source_index import SourceUnavailable, resolve_source
 from .tiling import centres_inside, check_edges, plan_sha256, plan_tiles, project_witness
-from .verify import verify_run
+from .verify import (
+    _parallel_file_hashes,
+    _parallel_image_metadata,
+    _use_file_hashes,
+    verify_run,
+)
 
 # Where a running job reports its progress and notices, if anyone listens:
 # set by process() and resume_job() for the calls they make on this thread.
@@ -189,6 +196,44 @@ def _safe(root: Path, relative: str) -> Path:
     if not full.resolve().is_relative_to(root):
         raise ValueError("Document job artifact escapes its root")
     return full
+
+
+def _regular_file_without_following_symlinks(path: Path) -> bool:
+    """Whether a hash input is a regular file without following an untrusted symlink."""
+    try:
+        return stat.S_ISREG(path.stat(follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _regular_directory_without_following_symlinks(path: Path) -> bool:
+    """Whether a scan root is a directory without following an untrusted symlink."""
+    try:
+        return stat.S_ISDIR(path.stat(follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _evidence_files_without_following_symlinks(root: Path) -> Iterator[Path]:
+    """Walk retained image evidence without enumerating entries below symlinked folders."""
+    pending = [root / "evidence"]
+    while pending:
+        directory = pending.pop()
+        if not _regular_directory_without_following_symlinks(directory):
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False) and path.suffix.lower() in {
+                        ".jpg",
+                        ".jpeg",
+                    }:
+                        yield path
+        except OSError:
+            continue
 
 
 # Commands that may change a job outside the directory it was written in, as recorded,
@@ -560,6 +605,13 @@ def _process(
         require_pdf_support()
     images = read_image_source(source) if kind == KIND else None
     policy = processing_config(config.data, pdf=kind != TEXT)
+    job_config = copy.deepcopy(config.data)
+    processing_settings = job_config.get("processing")
+    if (
+        isinstance(processing_settings, dict)
+        and processing_settings.get("start_stage") == "local_text"
+    ):
+        processing_settings.pop("start_stage")
     if images is not None and any(
         policy[name] is not None and policy[name]["adapter"] == "text" for name in ladder(policy)
     ):
@@ -644,8 +696,8 @@ def _process(
             **({"kind": KIND, "images": images.manifest()} if images else {}),
             **({"iiif": images.fetch} if images and images.fetch else {}),
         },
-        "config": config.data,
-        "config_sha256": digest(config.data),
+        "config": job_config,
+        "config_sha256": digest(job_config),
         "policy": policy,
         "hold_policy": HOLD_POLICY,
         **({"lexicon": lexicon} if lexicon else {}),
@@ -678,7 +730,7 @@ def _process(
             review_reasons=[],
             review=None,
             review_history=[],
-            next_action="local_text",
+            next_action=policy.get("start_stage", "local_text"),
         )
         for n in selected
     ]
@@ -909,6 +961,37 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         contested_before[page["page_id"]] = page.pop("contested", None)
         page.pop("edition", None)
     cache = current_session_cache() if materialize else None
+    verified_hashes: dict[str, str] = {}
+    verified_image_metadata: dict[str, tuple[int, str, tuple[int, int]]] = {}
+    if not materialize:
+        children = []
+        image_paths: list[tuple[Path, str]] = []
+        for stage in job["stages"]:
+            if stage["status"] == "not_started":
+                continue
+            child = _safe(root, stage["run_path"])
+            if child.exists() and (child / "manifest.json").is_file():
+                children.append((stage["stage_id"], child))
+        if children:
+            hash_paths = []
+            for _stage_id, child in children:
+                for name in ("config-snapshot.yml", "align-schema-snapshot.yml"):
+                    path = child / name
+                    if _regular_file_without_following_symlinks(path):
+                        hash_paths.append(path)
+                raw_dir = child / "raw"
+                if _regular_directory_without_following_symlinks(raw_dir):
+                    hash_paths.extend(
+                        path
+                        for path in raw_dir.iterdir()
+                        if _regular_file_without_following_symlinks(path)
+                    )
+                image_paths.extend(
+                    (child, path.relative_to(child).as_posix())
+                    for path in _evidence_files_without_following_symlinks(child)
+                )
+            verified_hashes = _parallel_file_hashes(hash_paths)
+            verified_image_metadata = _parallel_image_metadata(image_paths)
     for stage in job["stages"]:
         child = _safe(root, stage["run_path"])
         if stage["status"] == "not_started":
@@ -943,7 +1026,8 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             continue
         # The shared source is checked once (above, or by verify_job when only reading);
         # bind each child's claims to it without rereading the input for every attempt.
-        checkpoint = _stage_checkpoint(job, root, stage)
+        with _use_image_metadata(verified_image_metadata):
+            checkpoint = _stage_checkpoint(job, root, stage)
         identity = checkpoint.job
         assert identity is not None
         if identity["config_sha256"] != stage["config_sha256"]:
@@ -959,7 +1043,8 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         ):
             raise ValueError("Child run source/page identity disagrees with document job")
         if (child / "manifest.json").exists():
-            verification = verify_run(child, check_external_sources=False)
+            with _use_file_hashes(verified_hashes), _use_image_metadata(verified_image_metadata):
+                verification = verify_run(child, check_external_sources=False)
             if verification["status"] != "pass":
                 raise ValueError("Child run verification failed")
         stage_attempts: list[dict[str, Any]] = []
@@ -1191,7 +1276,14 @@ IMAGE_STAGES = ("local_image", "image", "second_opinion")
 CONCURRENT_STAGES = ("image", "second_opinion")
 # A remote reader's failure that a second request may not repeat. Each page gets one retry.
 TRANSIENT_FAILURES = frozenset(
-    {"MODEL_TIMEOUT", "MODEL_HTTP_ERROR", "MODEL_NETWORK_ERROR", "MODEL_UNAVAILABLE"}
+    {
+        "MODEL_EMPTY_RESPONSE",
+        "MODEL_HTTP_ERROR",
+        "MODEL_NETWORK_ERROR",
+        "MODEL_RATE_LIMIT",
+        "MODEL_TIMEOUT",
+        "MODEL_UNAVAILABLE",
+    }
 )
 # A reader that declines a page, or runs past max_tokens on it: asking again with the same
 # settings buys the same answer, or the same toss of a coin. The page is held and the job
@@ -1846,6 +1938,41 @@ def _halted_auth_stages(job: dict) -> list[dict]:
     return result
 
 
+def _halted_adapter_failure_stages(job: dict) -> list[dict]:
+    """Latest halted page attempts with a typed adapter failure, one page per retry plan."""
+    pages = {page["page_number"]: page for page in job["pages"]}
+    stages = job["stages"]
+    result: list[dict] = []
+    for index, stage in enumerate(stages):
+        if stage["status"] != "halted":
+            continue
+        for number in stage["pages"]:
+            page = pages[number]
+            attempt = next(
+                (
+                    item
+                    for item in reversed(page["attempts"])
+                    if item["run_path"] == stage["run_path"]
+                ),
+                None,
+            )
+            if (
+                attempt is None
+                or attempt["outcome"] != "failed"
+                or (attempt.get("failure") or {}).get("type") != "AdapterFailure"
+            ):
+                continue
+            later = any(
+                other["stage"] == stage["stage"]
+                and number in other["pages"]
+                and other["status"] != "not_started"
+                for other in stages[index + 1 :]
+            )
+            if not later:
+                result.append({**stage, "pages": [number]})
+    return result
+
+
 def _owed_retries(job: dict, root: Path) -> list[dict]:
     """Stages that failed transiently and whose one retry a budget pause stopped before
     it was planned. A page a person has reviewed since is settled, not owed a reading."""
@@ -1932,8 +2059,19 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                 # pages never started still go to this stage.
                 groups = [numbers for numbers in batch if numbers not in started] + groups
             if stop:
-                _stop_for_budget(job, stop)
-                return _publish(job, root)
+                pending = any(
+                    page["next_action"] == name
+                    or (
+                        benchmark
+                        and benchmark["stage"] == name
+                        and page["page_number"] % benchmark["every_nth_page"] == 0
+                        and not any(attempt["stage"] == name for attempt in page["attempts"])
+                    )
+                    for page in job["pages"]
+                )
+                if pending:
+                    _stop_for_budget(job, stop)
+                    return _publish(job, root)
     job["status"] = "completed"
     job["next_action"] = _review_next_action(job)
     return _publish(job, root)
@@ -1988,6 +2126,7 @@ def resume_job(
     *,
     adapter_path: Path | None = None,
     raise_limits: dict[str, int | float] | None = None,
+    retry_failed: bool = False,
     progress: Progress | None = None,
     trust_endpoints: Iterable[str] = (),
 ) -> dict:
@@ -1995,7 +2134,7 @@ def resume_job(
     token = _progress.set(progress)
     try:
         with session_cache():
-            return _resume_job(job_dir, adapter_path, raise_limits, trust_endpoints)
+            return _resume_job(job_dir, adapter_path, raise_limits, retry_failed, trust_endpoints)
     finally:
         _progress.reset(token)
 
@@ -2004,6 +2143,7 @@ def _resume_job(
     job_dir: Path,
     adapter_path: Path | None,
     raise_limits: dict[str, int | float] | None,
+    retry_failed: bool,
     trust_endpoints: Iterable[str] = (),
 ) -> dict:
     root = job_dir.expanduser().resolve()
@@ -2026,7 +2166,10 @@ def _resume_job(
         _refresh(job, root)
         if raise_limits:
             _raise_limits(job, raise_limits)
-        if job["status"] == "halted" and str(job.get("halt_reason")).startswith("attempt_stopped:"):
+        attempt_stopped = job["status"] == "halted" and str(job.get("halt_reason")).startswith(
+            "attempt_stopped:"
+        )
+        if attempt_stopped:
             stopped_id = str(job["halt_reason"]).split(":")[1]
             if any(
                 stage["stage_id"] == stopped_id and stage["status"] == "not_started"
@@ -2035,6 +2178,17 @@ def _resume_job(
                 # Nothing was sent: its pages are planned again from where they stand.
                 job.update(status="processing", halt_reason=None)
                 return _continue(job, root, adapter_path)
+        if job["status"] == "halted" and retry_failed:
+            retry_groups: dict[str, list[dict]] = {}
+            for stage in _halted_adapter_failure_stages(job):
+                retry_groups.setdefault(stage["stage"], []).append(stage)
+            if retry_groups:
+                for name, stages in retry_groups.items():
+                    concurrent = _batching(job, name)[1]
+                    if not _retry(job, root, stages, adapter_path, concurrent):
+                        return _publish(job, root)
+                return _continue(job, root, adapter_path)
+        if attempt_stopped:
             stopped = [stage for stage in job["stages"] if stage["status"] == "halted"]
             auth = _halted_auth_stages(job)
             if auth:
@@ -2314,7 +2468,57 @@ def _named_code_caution(job: dict, root: Path) -> str:
 
 
 def verify_job(job_dir: Path) -> dict:
+    with without_session_cache():
+        return _verify_job(job_dir)
+
+
+def _page_coverage(job: dict, root: Path, *, verified: bool = False) -> dict[str, Any]:
+    """Summarize attempts; count image outputs only after their child runs verify."""
+    verified_stages = {
+        stage["stage_id"]
+        for stage in job["stages"]
+        if verified
+        and stage["status"] == "completed"
+        and (_safe(root, stage["run_path"]) / "manifest.json").is_file()
+    }
+    configured = {name for name in ladder(job["policy"]) if job["policy"].get(name) is not None}
+    completed_pages = 0
+    completed_image_pages = []
+    failed_pages = []
+    pending_pages = []
+    for page in job["pages"]:
+        attempts = page["attempts"]
+        completed = {
+            attempt["attempt_id"] for attempt in attempts if attempt["outcome"] == "completed"
+        }
+        if page.get("selected_attempt") in completed and page["next_action"] not in configured:
+            completed_pages += 1
+        if not any(attempt["outcome"] == "completed" for attempt in attempts):
+            pending_pages.append(page["page_number"])
+        if attempts and attempts[-1]["outcome"] == "failed":
+            failed_pages.append(page["page_number"])
+        if any(
+            attempt["stage"] == "image"
+            and attempt["outcome"] == "completed"
+            and attempt["attempt_id"].split(":", 1)[0] in verified_stages
+            and attempt.get("raw_artifact")
+            and attempt.get("raw_sha256")
+            for attempt in attempts
+        ):
+            completed_image_pages.append(page["page_number"])
+    return {
+        "selected_pages": len(job["selected_pages"]),
+        "completed_image_pages": sorted(completed_image_pages),
+        "completed_pages": completed_pages,
+        "failed_pages": sorted(failed_pages),
+        "pending_pages": sorted(pending_pages),
+    }
+
+
+def _verify_job(job_dir: Path) -> dict:
     root = job_dir.expanduser().resolve()
+    job: dict | None = None
+    evidence_verified = False
     try:
         job = _load(root)
         if job["status"] == "processing":
@@ -2325,6 +2529,7 @@ def verify_job(job_dir: Path) -> dict:
                 "reason": "unfinished",
                 "job_id": job["job_id"],
                 "out_dir": str(root),
+                "page_coverage": _page_coverage(job, root),
                 "error": "This job did not finish: it was interrupted, or it is still running. "
                 f"Run `pageledger resume {shlex.quote(str(root))}` to finish it, then verify again."
                 + _named_code_caution(job, root),
@@ -2334,6 +2539,7 @@ def verify_job(job_dir: Path) -> dict:
         _refresh(job, root, materialize=False)
         if before != [_derived(p) for p in job["pages"]]:
             raise ValueError("Job selections disagree with retained evidence")
+        evidence_verified = True
         from .document_report import build_document_report, verify_document_report
 
         report = verify_document_report(root)
@@ -2352,6 +2558,7 @@ def verify_job(job_dir: Path) -> dict:
             "job_id": job["job_id"],
             "out_dir": str(root),
             "warnings": warnings,
+            "page_coverage": _page_coverage(job, root, verified=True),
         }
         if job["status"] in ("halted", "failed"):
             # An intact record of a job that stopped is still a pass; say that it stopped.
@@ -2359,4 +2566,10 @@ def verify_job(job_dir: Path) -> dict:
             result["job_next_action"] = job.get("next_action")
         return result
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        return {"status": "fail", "out_dir": str(root), "error": str(exc)}
+        result = {"status": "fail", "out_dir": str(root), "error": str(exc)}
+        if isinstance(job, dict):
+            try:
+                result["page_coverage"] = _page_coverage(job, root, verified=evidence_verified)
+            except (ValueError, OSError, KeyError, TypeError):
+                pass
+        return result

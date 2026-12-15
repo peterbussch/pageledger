@@ -57,6 +57,7 @@ ADAPTER_FAILURE_CODES = frozenset(
         "MODEL_TIMEOUT",
         "MODEL_HTTP_ERROR",
         "MODEL_QUOTA",
+        "MODEL_RATE_LIMIT",
         "MODEL_OUTPUT_TRUNCATED",
         "MODEL_CONTENT_FILTERED",
         "MODEL_RECITATION",

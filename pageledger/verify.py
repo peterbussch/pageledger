@@ -6,8 +6,13 @@ validate extraction accuracy or replace the JSON Schemas in ``schemas/``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,9 +20,9 @@ import yaml
 
 from .aligner import ALIGNABLE_FORMATS, align_page, load_schema_spec
 from .artifacts import ARTIFACT_PATHS, _safe_resolve, build_rerun_manifest, render_audit_markdown
-from .checkpoint import file_digest as _sha256
 from .config import PageLedgerConfig
 from .grading import grade_page
+from .image_evidence import jpeg_dimensions, read_image_artifact
 from .image_source import (
     KIND,
     carrier_sha256,
@@ -32,6 +37,94 @@ from .replay import ReplayError, _validate_reproducibility_profile
 from .source_index import find_indexed
 
 REQUIRED_ARTIFACTS = set(ARTIFACT_PATHS)
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_FILE_HASHES: ContextVar[dict[str, str] | None] = ContextVar(
+    "pageledger_verify_hashes", default=None
+)
+
+
+def _sha256(path: Path) -> str:
+    """Hash the current file bytes; verification never trusts a session cache."""
+    hashes = _FILE_HASHES.get()
+    key = str(path)
+    if hashes is not None and key in hashes:
+        return hashes[key]
+    return _sha256_disk(path)
+
+
+def _sha256_disk(path: Path) -> str:
+    """Read every byte of a file and hash it without the processing session cache."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+@contextmanager
+def _use_file_hashes(hashes: dict[str, str]) -> Iterator[None]:
+    token = _FILE_HASHES.set(hashes)
+    try:
+        yield
+    finally:
+        _FILE_HASHES.reset(token)
+
+
+def _parallel_file_hashes(paths: list[Path]) -> dict[str, str]:
+    """Hash independent files from disk once, using a bounded pool and sorted failures."""
+    ordered = sorted(set(paths), key=str)
+    if not ordered:
+        return {}
+    workers = min(4, len(ordered))
+    batches = [ordered[index::workers] for index in range(workers)]
+
+    def hash_batch(items: list[Path]) -> list[tuple[str, str | Exception]]:
+        outcomes: list[tuple[str, str | Exception]] = []
+        for path in items:
+            try:
+                outcomes.append((str(path), _sha256_disk(path)))
+            except Exception as exc:
+                outcomes.append((str(path), exc))
+        return outcomes
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageledger-hash") as pool:
+        outcomes = [outcome for batch in pool.map(hash_batch, batches) for outcome in batch]
+    failures = {key: value for key, value in outcomes if isinstance(value, Exception)}
+    for path in ordered:
+        if str(path) in failures:
+            raise failures[str(path)]
+    return {key: value for key, value in outcomes if isinstance(value, str)}
+
+
+def _parallel_image_metadata(
+    paths: list[tuple[Path, str]],
+) -> dict[str, tuple[int, str, tuple[int, int]]]:
+    """Read and check independent retained JPEGs from disk with a bounded pool."""
+    ordered = sorted(set(paths), key=lambda item: (str(item[0]), item[1]))
+    if not ordered:
+        return {}
+    workers = min(4, len(ordered))
+    batches = [ordered[index::workers] for index in range(workers)]
+
+    def check_batch(
+        items: list[tuple[Path, str]],
+    ) -> list[tuple[str, tuple[int, str, tuple[int, int]] | None]]:
+        outcomes: list[tuple[str, tuple[int, str, tuple[int, int]] | None]] = []
+        for root, artifact in items:
+            try:
+                data = read_image_artifact(root, artifact)
+                checked = (len(data), hashlib.sha256(data).hexdigest(), jpeg_dimensions(data))
+                outcomes.append((str(root / artifact), checked))
+            except (OSError, TypeError, ValueError):
+                outcomes.append((str(root / artifact), None))
+        return outcomes
+
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="pageledger-image-hash"
+    ) as pool:
+        outcomes = [outcome for batch in pool.map(check_batch, batches) for outcome in batch]
+    return {key: value for key, value in outcomes if value is not None}
+
 
 # The first PageLedger whose rules this verifier shares, for each kind of evidence
 # a run derives from its readings. A run written by that version or a later one
@@ -1052,7 +1145,7 @@ def _check_derived(
                 return  # reported with the alignment schema hash check
             loaded = yaml.load(
                 snapshot.read_text(encoding="utf-8"),
-                Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+                Loader=_YAML_LOADER,
             )
             spec = load_schema_spec({"schema": loaded.get("schema", loaded)})
         else:
@@ -1390,7 +1483,7 @@ def _load_artifact(key: str, path: Path) -> Any:
         return path.read_text(encoding="utf-8")
     text = path.read_text(encoding="utf-8")
     if key in {"config_snapshot", "route_map", "rerun_manifest"}:
-        value = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+        value = yaml.load(text, Loader=_YAML_LOADER)
         if not isinstance(value, dict):
             raise ValueError("top level must be a mapping")
         return value

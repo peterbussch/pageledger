@@ -11,6 +11,10 @@ STAGES = ("local_text", "local_ocr", "second_ocr", "local_image", "image", "seco
 # recorded.
 CORE_STAGES = ("local_text", "local_ocr", "image", "second_opinion")
 OPTIONAL_STAGES = ("second_ocr", "local_image")
+# Where a job's pages start. `image` sends every page straight to the image reader and
+# reads none of the earlier stages; the key is recorded only then, so a config without
+# it (or with `local_text`) compiles to the policy its jobs always recorded.
+START_STAGES = ("local_text", "image")
 # Stages whose reading comes from a model that writes text (a reader), in the order
 # a contested page prefers them as its base: the paid reader, then the local one.
 READER_STAGES = ("image", "local_image", "second_opinion")
@@ -40,11 +44,25 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
         "lexicon",
         "contest",
         "tiling",
+        "start_stage",
     }
     if unknown:
         raise ValueError(f"Unknown processing key: {sorted(unknown)[0]}")
+    start = value.get("start_stage", "local_text")
+    if start not in START_STAGES:
+        raise ValueError(f"processing.start_stage must be one of: {', '.join(START_STAGES)}")
+    skipped = STAGES[: STAGES.index(start)]
+    for name in skipped:
+        if value.get(name) is not None:
+            raise ValueError(
+                f"processing.start_stage: {start} skips the {name} stage; remove processing.{name}"
+            )
     result: dict[str, Any] = {}
     for name in STAGES:
+        if name in skipped:
+            if name in CORE_STAGES:
+                result[name] = None
+            continue
         if name in OPTIONAL_STAGES and value.get(name) is None:
             continue
         default = None
@@ -79,7 +97,7 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
         result[name] = {"adapter": adapter, "adapter_options": dict(options), "prompt": prompt}
     if result["second_opinion"] is not None and result["image"] is None:
         raise ValueError("second_opinion requires an image stage")
-    if result["image"] is not None and result["local_ocr"] is None:
+    if start != "image" and result["image"] is not None and result["local_ocr"] is None:
         raise ValueError("An image stage requires an explicit local_ocr stage")
     for name in OPTIONAL_STAGES:
         if name in result and result["local_ocr"] is None:
@@ -127,6 +145,8 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
     if local_image and "max_local_image_pages" not in limits:
         raise ValueError("A local_image stage requires a positive max_local_image_pages bound")
     result["limits"] = normalized
+    if start == "image":
+        _image_first(value, result)
     links = value.get("links", {})
     if not isinstance(links, dict) or set(links) - {"article", "custody"}:
         raise ValueError("processing.links accepts article and custody references only")
@@ -186,7 +206,32 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
         result["contest"] = dict(contest)
     if tiling:
         result["tiling"] = tiling
+    if start != "local_text":
+        result["start_stage"] = start
     return result
+
+
+def _image_first(value: dict[str, Any], result: dict[str, Any]) -> None:
+    """Check a job whose pages start at the image reader; refuse settings that would do nothing."""
+    if result["image"] is None:
+        raise ValueError("processing.start_stage: image requires processing.image")
+    if result["limits"]["max_image_pages"] < 1:
+        raise ValueError(
+            "processing.start_stage: image needs processing.limits.max_image_pages above 0: "
+            "every page goes to the image reader"
+        )
+    if value.get("escalate_on", ["hold"]) != ["hold"]:
+        raise ValueError(
+            "processing.escalate_on does nothing with start_stage: image, where every page "
+            "already goes to the image reader; remove it"
+        )
+    if value.get("contest") is not None:
+        raise ValueError(
+            "processing.contest compares a reader's text with a literal reading, and "
+            "start_stage: image reads none; remove one of them"
+        )
+    if result["second_opinion"] is not None:
+        raise ValueError("processing.second_opinion cannot follow start_stage: image; remove it")
 
 
 # The reader stages tiling can cut up (only the paid reader so far: local_image and
@@ -285,5 +330,8 @@ def _escalation(value: dict[str, Any], *, contest: bool) -> tuple[list[str], dic
 
 
 def ladder(policy: dict[str, Any]) -> tuple[str, ...]:
-    """The stages a job's policy names, in climbing order: the 0.6 four plus any 0.8 ones."""
-    return tuple(name for name in STAGES if name in policy)
+    """The stages a job's pages can reach, in climbing order: the 0.6 four plus any 0.8
+    ones the policy names, from the stage its pages start at."""
+    names = tuple(name for name in STAGES if name in policy)
+    start = policy.get("start_stage")
+    return names if start is None else names[names.index(start) :]

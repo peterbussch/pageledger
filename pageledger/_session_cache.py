@@ -266,3 +266,13 @@ def session_cache() -> Iterator[SessionCache]:
     finally:
         cache.close()
         _CURRENT.reset(token)
+
+
+@contextmanager
+def without_session_cache() -> Iterator[None]:
+    """Make every file check in an audit read the current bytes from disk."""
+    token = _CURRENT.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)

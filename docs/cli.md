@@ -37,7 +37,7 @@ such as stage, route and disposition are defined in the
 | `fetch` | `fetch URL --out DIR [--pages RANGE] [--delay SECONDS] [--max-image-bytes N] [--resume] [--json]` | Every selected canvas fetched. | Some canvases missing (the snapshot is `incomplete`), or runtime error. |
 | `doctor` | `doctor [--config FILE] [--all] [--json]` | Diagnostics reported; findings do not change the exit code. | Runtime error. |
 | `run` | `run INPUT... (--config FILE | --adapter text|pdf_text|pdf_ocr) --out DIR [--pages RANGE] [--routes FILE] [--resumable] [--dry-run] [--json] [--log-level LEVEL] [--adapter-path DIR]` | Run completed, including partial results without failed or unattempted pages. | Partial run with failed or unattempted pages, or runtime error. |
-| `resume` | `resume RUN_DIR [--adapter-path DIR] [--raise-limit LIMIT=VALUE] [--json]` | Work resumed, paused, or already finalized. | Halted/failed result or runtime error. |
+| `resume` | `resume RUN_DIR [--adapter-path DIR] [--raise-limit LIMIT=VALUE] [--retry-failed] [--json]` | Work resumed, paused, or already finalized. | Halted/failed result or runtime error. |
 | `rerun` | `rerun PARENT_DIR --config FILE --out DIR [--dry-run] [--json] [--log-level LEVEL] [--adapter-path DIR]` | Rerun completed. | Any partial execution result or runtime error. |
 | `compare` | `compare RUN_A RUN_B [--json]` | Comparison written, including when changes are unranked. | Runtime error. |
 | `classify` | `classify [INPUT...] --out FILE [--config FILE] [--from-run DIR] [--adapter SPEC] [--adapter-path DIR] [--json]` | Route map written. | Runtime error. |
@@ -326,6 +326,8 @@ pageledger run book.pdf --adapter pdf_ocr --resumable --out runs/book/
 pageledger resume runs/book/
 pageledger inspect runs/book/
 pageledger verify runs/book/
+# For a halted document job, explicitly retry its latest failed adapter attempt:
+pageledger resume jobs/book/ --retry-failed
 ```
 
 Continues an individual run created with `run --resumable`, or a job
@@ -338,6 +340,12 @@ name. A built-in adapter loads as always, but a custom one (`module:object`)
 runs only if its module is in a folder given with `--adapter-path`, outside the
 job or run, and the object is defined there. From these records only an adapter
 class or object (with `supports` and `extract`) is built, never a plain function.
+`--retry-failed` applies only to document jobs. It explicitly retries each latest
+halted page attempt whose record contains an `AdapterFailure`, including failures
+that plain `resume` leaves halted. The failed attempt and its files stay intact;
+the retry is a new recorded attempt, then remaining pages continue. Plain
+`resume` keeps the existing automatic recovery for unread `MODEL_AUTH` image
+failures. A retry that needs more budget pauses until the relevant limit is raised.
 An adapter installed with pip is allowed by giving its own package folder, for
 example `.../site-packages/their_reader`; site-packages itself, or a folder above
 it, is refused. Otherwise `resume` refuses before anything changes. The same holds
@@ -509,6 +517,9 @@ The record is intact: every file matches what was recorded. This does not check 
 ```
 
 A failure names the file that does not match what was recorded.
+`verify` hashes current disk bytes on every invocation, without a session-cache
+shortcut. Document-job file hashes and retained image evidence checks use a
+bounded thread pool; findings stay in record order.
 
 For a job, `verify` checks the source, retained attempts, selections, and
 report, in whatever directory the job is now. A job that did not finish (its
@@ -526,6 +537,10 @@ source's recorded path fail. For a IIIF snapshot it also reports
 `iiif_snapshot_incomplete`, `iiif_record_changed` and `iiif_snapshot_grown` (see
 [durable job and attempts](processing-spec.md#durable-job-and-attempts)). See
 [deposit a job](share-and-cite.md#deposit-a-job).
+The job's JSON result also includes `page_coverage`: the selected-page count,
+pages with a verified completed image attempt, pages with a completed selected
+reading, pages whose latest attempt failed, and selected pages with no completed
+attempt.
 
 For a run, it checks that the files in the run directory agree with one another: manifest
 declarations, identifiers, hashes, page counts, raw and normalized references,
@@ -829,9 +844,10 @@ Configuration sections and defaults:
 | `schema.columns[].name` | string | Required. `type` is `string` (default), `integer`, or `number`; `required` is boolean (default false); `aliases` is a list of strings (default empty). |
 | `schema.checks[]` | list | Optional entries require `name` and `expression`; `tolerance` is a non-negative number (default 0). Expressions allow one `==` and `+`, `-`, `*` over declared numeric columns and numeric constants. |
 | `schema.quality.minimum_required_column_coverage`, `low_confidence_threshold` | numbers 0–1 | Optional grading floors. |
-| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage; `second_opinion` needs `image`; `image` needs `max_image_pages` and `local_image` needs `max_local_image_pages`, written out; 0 pauses the job before that stage (see [one budget](processing-spec.md#one-budget-for-the-job)). See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
+| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage unless `start_stage: image`; `second_opinion` needs `image`; `image` needs `max_image_pages` and `local_image` needs `max_local_image_pages`, written out. See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
+| `processing.start_stage` | `local_text` or `image` | Defaults to `local_text`. `image` skips `local_text` and `local_ocr`, requires `processing.image` and positive `max_image_pages`, and refuses profiles for skipped stages. See [image-first jobs](processing-spec.md#policy-and-configuration). |
 | `processing.limits.max_attempt_pages`, `max_tokens`, `max_cost_usd` | non-negative integer, integer, number | No limit unless set. |
-| `processing.limits.max_image_pages` | non-negative integer | `0`. Must be positive to enable image stage. |
+| `processing.limits.max_image_pages` | non-negative integer | `0`. Must be positive for `start_stage: image`. |
 | `processing.limits.max_local_image_pages` | non-negative integer | `0`; accepted only with a `local_image` stage, and must then be positive. Not counted by `max_image_pages`. |
 | `processing.escalate_on` | list | `[hold]`. Adds `rough`, `disagreement` or `always` to what makes a page climb; must include `hold`, each once. See [climb on roughness and disagreement](processing-spec.md#climb-on-roughness-and-disagreement). |
 | `processing.lexicon` | mapping | Optional; `provider: pymorphy3` with `language: ru`, or `provider: wordlist` with `path`; `rough_below` (a share above 0, at most 1, default 1) only with the `rough` trigger. Needs the `rough` trigger or `contest`. |

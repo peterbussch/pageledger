@@ -1010,7 +1010,18 @@ def test_a_tampered_copy_of_an_old_job_fails(
     job = _copy_release(version, "job", tmp_path)
     tamper(job)
     result = verify_job(job)
-    assert result == {"status": "fail", "out_dir": str(job), "error": result["error"]}
+    assert {key: value for key, value in result.items() if key != "page_coverage"} == {
+        "status": "fail",
+        "out_dir": str(job),
+        "error": result["error"],
+    }
+    assert set(result["page_coverage"]) == {
+        "selected_pages",
+        "completed_image_pages",
+        "completed_pages",
+        "failed_pages",
+        "pending_pages",
+    }
     assert result["error"].startswith(error)
 
 
