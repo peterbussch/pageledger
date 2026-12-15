@@ -215,18 +215,21 @@ def test_an_empty_tile_is_read_as_empty_only_where_the_layout_found_nothing(tile
     assert caught.value.code == "MODEL_EMPTY_RESPONSE"
 
 
-def test_a_quota_failure_stops_the_page_with_the_tiles_read_so_far(tiled):
+@pytest.mark.parametrize(("code", "status"), [("MODEL_QUOTA", 402), ("MODEL_RATE_LIMIT", 429)])
+def test_a_quota_or_rate_limit_failure_stops_the_page_with_the_tiles_read_so_far(
+    tiled, code, status
+):
     read, plan, run, _, log = tiled
-    answers = [reply("text 0"), AdapterFailure("MODEL_QUOTA", http_status=429), reply("never")]
+    answers = [reply("text 0"), AdapterFailure(code, http_status=status), reply("never")]
     with pytest.raises(AdapterFailure) as caught:
         read(answers)
-    assert caught.value.code == "MODEL_QUOTA"
+    assert caught.value.code == code
     partial = caught.value.partial_result
     assert partial.content == "text 0"
     tiles = partial.input_evidence["tiles"]
     assert [(t["tile_id"], t["outcome"], t["failure_code"]) for t in tiles] == [
         ("t01", "completed", None),
-        ("t02", "failed", "MODEL_QUOTA"),
+        ("t02", "failed", code),
     ]
     # Tiles never sent are neither rendered nor listed; the plan lists them all.
     assert len(log.read_text().splitlines()) == 2

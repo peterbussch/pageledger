@@ -207,7 +207,8 @@ environment are ignored, so neither can carry a key elsewhere.
 | The provider declined to recite a source | `MODEL_RECITATION` |
 | The reading was empty | `MODEL_EMPTY_RESPONSE` |
 | HTTP 401 or 403 | `MODEL_AUTH` |
-| HTTP 402 or 429 | `MODEL_QUOTA` |
+| HTTP 402 | `MODEL_QUOTA` |
+| HTTP 429, after the waits described below | `MODEL_RATE_LIMIT` |
 | Any other HTTP error, including a redirect | `MODEL_HTTP_ERROR` |
 | No complete answer within `timeout_seconds` | `MODEL_TIMEOUT` |
 | No connection | `MODEL_NETWORK_ERROR` |
@@ -217,14 +218,15 @@ environment are ignored, so neither can carry a key elsewhere.
 
 HTTP 429 is retried at most twice, using `Retry-After` seconds or an HTTP date,
 with 1 s then 2 s backoff when the header is absent or malformed. A delay of
-60 s or more, or one beyond the remaining request timeout, returns `MODEL_QUOTA`
-without retrying early. HTTP 401, 402, 403, timeouts, network errors and other HTTP errors
+60 s or more, or one beyond the remaining request timeout, returns
+`MODEL_RATE_LIMIT` without retrying early. HTTP 401, 402, 403, timeouts, network errors and other HTTP errors
 are not retried by the adapter. No key or provider response body enters failure records.
 
 In a job's image stages, every failed request keeps the image it sent, with an
 empty reading, as the failure's partial result. In a job that counts as reading nothing: a
-page that times out or meets a network, HTTP or availability error is requested
-once more by the job, and held if that fails too (see
+page that times out, is rate-limited (`MODEL_RATE_LIMIT`), or meets a network,
+HTTP or availability error is requested once more by the job, and held if that
+fails too; an exhausted quota (`MODEL_QUOTA`) halts the job instead (see
 [Failed remote reads](processing-spec.md#failed-remote-reads)). A page read in
 tiles stops at the tile that failed so; the tiles already read are kept and
 the page is held.

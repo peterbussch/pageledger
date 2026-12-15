@@ -796,6 +796,7 @@ PROCESSING_KEYS = (
     "escalate_on",
     "lexicon",
     "contest",
+    "start_stage",
 )
 
 
@@ -813,7 +814,8 @@ def test_config_keys_are_a_superset_of_the_snapshot() -> None:
 
 @pytest.mark.parametrize("key", PROCESSING_KEYS)
 def test_processing_keys_are_still_known(key: str) -> None:
-    """processing_config checks its keys inline, so probe each 0.8 key by name."""
+    """processing_config checks its keys inline, so probe each key by name: those of 0.8,
+    and start_stage, added in 0.9.2."""
     try:
         processing_config.processing_config({"processing": {key: None}}, pdf=False)
     except ValueError as exc:
@@ -1010,18 +1012,9 @@ def test_a_tampered_copy_of_an_old_job_fails(
     job = _copy_release(version, "job", tmp_path)
     tamper(job)
     result = verify_job(job)
-    assert {key: value for key, value in result.items() if key != "page_coverage"} == {
-        "status": "fail",
-        "out_dir": str(job),
-        "error": result["error"],
-    }
-    assert set(result["page_coverage"]) == {
-        "selected_pages",
-        "completed_image_pages",
-        "completed_pages",
-        "failed_pages",
-        "pending_pages",
-    }
+    # A failing result says only that and why: it has no page_coverage, which is
+    # counted from evidence that verified.
+    assert result == {"status": "fail", "out_dir": str(job), "error": result["error"]}
     assert result["error"].startswith(error)
 
 

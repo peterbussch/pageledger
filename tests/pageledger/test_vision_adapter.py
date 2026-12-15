@@ -160,7 +160,7 @@ def test_finish_states_become_typed_failures(pdf, endpoint, finish, content, cod
     [
         (401, READING, "MODEL_AUTH"),
         (403, READING, "MODEL_AUTH"),
-        (429, READING, "MODEL_QUOTA"),
+        (429, READING, "MODEL_RATE_LIMIT"),
         (402, READING, "MODEL_QUOTA"),
         (500, READING, "MODEL_HTTP_ERROR"),
         (302, READING, "MODEL_HTTP_ERROR"),
@@ -175,6 +175,8 @@ def test_endpoint_failures_become_typed_failures(pdf, endpoint, status, reply, c
     failure = _failure(pdf, endpoint)
 
     assert failure.code == code
+    assert failure.http_status == (None if status == 200 else status)
+    # Only a rate limit is waited out and asked again; an exhausted quota (402) is not.
     assert len(Endpoint.requests) == (3 if status == 429 else 1)
 
 
@@ -270,8 +272,8 @@ def test_a_failed_page_names_its_failure_code(pdf, endpoint, tmp_path, capsys):
     out = tmp_path / "run"
     assert main(["run", str(pdf), "--config", str(config), "--out", str(out)]) == 1
 
-    assert "AdapterFailure: MODEL_QUOTA (HTTP 429)" in capsys.readouterr().err
-    assert "AdapterFailure: MODEL_QUOTA (HTTP 429)" in (out / "run.log").read_text()
+    assert "AdapterFailure: MODEL_RATE_LIMIT (HTTP 429)" in capsys.readouterr().err
+    assert "AdapterFailure: MODEL_RATE_LIMIT (HTTP 429)" in (out / "run.log").read_text()
 
 
 def test_a_dry_run_plans_every_page_of_a_pdf(tmp_path):
@@ -338,7 +340,7 @@ def test_a_document_job_can_send_empty_pages_to_a_vision_model(pdf, endpoint, tm
 
 
 @pytest.mark.parametrize("header, expected", [("7", 7.0), (None, 1.0), ("bad", 1.0)])
-def test_quota_retry_honors_retry_after_and_recovers(monkeypatch, header, expected):
+def test_rate_limit_retry_honors_retry_after_and_recovers(monkeypatch, header, expected):
     import io
     import urllib.error
     from email.message import Message
@@ -347,7 +349,7 @@ def test_quota_retry_honors_retry_after_and_recovers(monkeypatch, header, expect
     if header is not None:
         headers["Retry-After"] = header
     replies = [
-        urllib.error.HTTPError("http://localhost", 429, "quota", headers, None),
+        urllib.error.HTTPError("http://localhost", 429, "rate limit", headers, None),
         io.BytesIO(json.dumps(READING).encode()),
     ]
     calls, sleeps = [], []
@@ -377,13 +379,14 @@ def test_long_retry_after_is_retained_without_retrying_early(monkeypatch):
     class Opener:
         def open(self, request, timeout):
             calls.append(timeout)
-            raise urllib.error.HTTPError("http://localhost", 429, "quota", headers, None)
+            raise urllib.error.HTTPError("http://localhost", 429, "rate limit", headers, None)
 
     monkeypatch.setattr(vision.urllib.request, "build_opener", lambda *args: Opener())
     monkeypatch.setattr(vision.time, "time", lambda: 1792076400.0)  # 15:00 UTC
     monkeypatch.setattr(vision.time, "sleep", lambda seconds: pytest.fail("must not sleep"))
     with pytest.raises(AdapterFailure) as caught:
         vision.VisionAdapter(base_url="http://localhost/v1", model="m")._post(b"{}")
+    assert caught.value.code == "MODEL_RATE_LIMIT"
     assert caught.value.http_status == 429 and len(calls) == 1
 
 

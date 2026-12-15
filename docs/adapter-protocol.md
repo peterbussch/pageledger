@@ -214,9 +214,16 @@ retries, say so in its own documentation. The recovery rules are in the
 Use `pageledger.adapters.AdapterFailure(code, http_status=None,
 partial_result=None)` for a typed terminal failure. Codes are
 `MODEL_AUTH`, `MODEL_TIMEOUT`, `MODEL_HTTP_ERROR`, `MODEL_QUOTA`,
-`MODEL_OUTPUT_TRUNCATED`, `MODEL_NETWORK_ERROR`, `MODEL_INVALID_RESPONSE`,
-`MODEL_EMPTY_RESPONSE`, `MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`,
-`MODEL_UNAVAILABLE`, `IMAGE_RENDER_ERROR`, and `IMAGE_EVIDENCE_INVALID`.
+`MODEL_RATE_LIMIT`, `MODEL_OUTPUT_TRUNCATED`, `MODEL_NETWORK_ERROR`,
+`MODEL_INVALID_RESPONSE`, `MODEL_EMPTY_RESPONSE`, `MODEL_CONTENT_FILTERED`,
+`MODEL_RECITATION`, `MODEL_UNAVAILABLE`, `IMAGE_RENDER_ERROR`, and
+`IMAGE_EVIDENCE_INVALID`. Raise `MODEL_RATE_LIMIT` when the provider is taking
+requests too fast for now (HTTP 429), and `MODEL_QUOTA` when the account has
+nothing left to spend (HTTP 402, or a usage limit without an HTTP status). A
+document job treats them differently: it asks once more for a rate-limited page
+of its `image` stage and then holds the page and goes on, but a quota failure
+there halts the job, because no later page would be read either (see
+[failed remote reads](processing-spec.md#failed-remote-reads)).
 `http_status` is an integer 100–599 or null. `partial_result` is an
 `ExtractionResult` or null. Resumable runs and jobs validate a
 partial result and keep it, with its usage, in the failure record; they never

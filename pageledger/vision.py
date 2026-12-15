@@ -65,6 +65,7 @@ _STOPS_A_PAGE = frozenset(
     {
         "MODEL_AUTH",
         "MODEL_QUOTA",
+        "MODEL_RATE_LIMIT",
         "MODEL_TIMEOUT",
         "MODEL_HTTP_ERROR",
         "MODEL_NETWORK_ERROR",
@@ -646,8 +647,11 @@ class VisionAdapter:
                     continue
                 if status in {401, 403}:
                     code = "MODEL_AUTH"
-                elif status in {402, 429}:
+                elif status == 402:
                     code = "MODEL_QUOTA"
+                elif status == 429:
+                    # Still limited after the waits above: the rate, not the balance.
+                    code = "MODEL_RATE_LIMIT"
                 else:
                     code = "MODEL_HTTP_ERROR"
                 raise AdapterFailure(code, http_status=status) from None

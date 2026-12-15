@@ -2,7 +2,7 @@
 
 This guide is organized by the symptom you see. A typed diagnostic is a
 PageLedger-authored error code and message. A typed adapter failure, such as
-`AdapterFailure: MODEL_QUOTA (HTTP 429)`, shows its code; other adapter
+`AdapterFailure: MODEL_RATE_LIMIT (HTTP 429)`, shows its code; other adapter
 messages are redacted, and when a message reads `<redacted>`, it does not
 establish the cause.
 
@@ -95,7 +95,8 @@ custom adapters that use the same failure codes.
 | `MODEL_AUTH` | The endpoint refused the credential (HTTP 401 or 403). | Fix or refresh the credential or route, then run `pageledger resume JOB_DIR` so the unread pages are read once authentication works. |
 | `MODEL_HTTP_ERROR` | The server answered with another HTTP error, shown as its HTTP status: often a `base_url` without its `/v1` or a model name the server does not know. | Compare `base_url` and `model` with the names `{base_url}/models` lists. |
 | `MODEL_UNAVAILABLE` | The variable that `env_key` names is not set. | Set it in the shell that runs PageLedger. |
-| `MODEL_QUOTA` | A rate limit or an exhausted quota (HTTP 402 or 429). | Wait, or use another route. A job with `processing.batch` sends up to `concurrent` image pages at once: lower `concurrent` if the provider limits requests per minute. Otherwise PageLedger sends one page at a time. |
+| `MODEL_RATE_LIMIT` | The provider is taking requests too fast for now (HTTP 429), also after the adapter waited and asked twice more. | Wait. A job with `processing.batch` sends up to `concurrent` image pages at once: lower `concurrent` if the provider limits requests per minute. Otherwise PageLedger sends one page at a time. A job asks once more, then holds the page and goes on; `pageledger resume JOB_DIR --retry-failed` reads the held pages later. |
+| `MODEL_QUOTA` | The account's quota or balance is used up (HTTP 402, or a subscription reader's usage limit). | Restore the quota or use another route. On the `image` stage this halts the job; `pageledger resume JOB_DIR --retry-failed` then reads the page it stopped on and goes on. |
 | `MODEL_TIMEOUT` | No answer within `timeout_seconds`. | A local model can need longer on a large page: raise `timeout_seconds`, up to 600, or lower `max_image_side`. |
 | `MODEL_OUTPUT_TRUNCATED` | The reading reached `max_tokens`: the model spent it reasoning, looped, or the page is very long. | See [models that reason before answering](vision-adapter.md#models-that-reason-before-answering) and [time, heat and loops](vision-adapter.md#local-models-time-heat-and-loops). |
 | `MODEL_CONTENT_FILTERED`, `MODEL_RECITATION` | The provider declined the page. | Read that page with another engine or by hand. |

@@ -121,13 +121,9 @@ keeps two copies of one job from both paying for the same pages.
 `adjudicate` work wherever the job is (see [moved jobs](#moved-and-copied-jobs)).
 
 `resume` retries unread image-stage `MODEL_AUTH` failures automatically, as
-before. It does not automatically repeat other halted adapter failures. Pass
-`--retry-failed` to retry the latest halted attempt for each affected page when
-the attempt records an `AdapterFailure`. This is an explicit new request: the
-failed run, checkpoint and raw evidence remain unchanged, and the retry is a new
-attempt beside them. After the retry, pages that had not yet reached a stage
-continue. If the retry is blocked by a budget, raise that limit and run
-`resume --retry-failed` again.
+before. It does not repeat any other failed request on its own. To have failed
+pages read again in the same job, pass `--retry-failed`; see
+[ask again for failed pages](#ask-again-for-failed-pages).
 
 Job recovery checks retained attempts before scheduling pending work. Saved
 responses are reused. An interrupted built-in local stage is retried once in
@@ -147,6 +143,66 @@ always; a custom one (`module:object`) runs only from the folder you pass with
 it with `--trust-endpoint URL`. So a job someone sent you cannot run code or send
 pages anywhere you did not choose; see
 [jobs, runs and bundles you receive](share-and-cite.md#jobs-runs-and-bundles-you-receive).
+
+### Ask again for failed pages
+
+```bash
+pageledger resume jobs/book --retry-failed
+```
+
+`resume --retry-failed` makes one new request for each eligible page. A page is
+eligible when all of these hold:
+
+| Condition | Why |
+|---|---|
+| No person has reviewed the page. | A reviewed page is settled. |
+| Its latest attempt failed. | A page whose latest request has an unknown outcome is not asked again: the provider may have answered and charged for it. |
+| That attempt read nothing: it kept no text, and for a page read in tiles no tile was read. | Asking again for a page that was partly read would pay again for what is already kept. |
+| The failure is `MODEL_TIMEOUT`, `MODEL_EMPTY_RESPONSE`, `MODEL_RATE_LIMIT`, `MODEL_HTTP_ERROR`, `MODEL_NETWORK_ERROR`, `MODEL_UNAVAILABLE`, `MODEL_QUOTA` or `MODEL_AUTH`, or the adapter's subprocess timed out (`TimeoutExpired`). | A new request can end differently once the provider answers, the quota is restored or the credential is repaired. A page the reader declined or cut off (`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`, `MODEL_OUTPUT_TRUNCATED`) would get the same answer, and any other failure is not known to be passing. |
+
+The flag applies to a job at rest: `completed`, `paused_budget`, or `halted`
+with a reason that names a stopped attempt (`attempt_stopped:…`). So it reads
+the page a quota failure halted a job on, and it reads the pages a completed job
+holds as `provider_failure` after a provider outage failed them twice. It is not
+applied to a job that was interrupted (resume continues that job first), to one
+whose stage could not start (resume starts it again first), or to one halted for
+another reason, such as `review_changed_plan`; the result says so.
+
+Every retry is a new attempt beside the failed one, whose run, checkpoint and
+raw files stay byte for byte as they were. Retries of a page count up:
+`image-0002-retry-1`, `image-0002-retry-2`. Each one counts against the job's
+limits like any other attempt, and is an ordinary read: if it fails in a way
+that halts a job, such as a quota failure, the job is halted, also when it was
+`completed` before.
+
+A job that was halted stays halted, with the `halt_reason` and `next_action` it
+had, unless its stop is resolved: every page the stopped stage did not read has
+now been read at that stage, and no other stage still stops the job with a
+failure it does not go on past or a request whose outcome is unknown. Only then
+does the job go on to the pages that had not reached a stage.
+
+When a limit leaves no room for a retry, the job pauses with status
+`paused_budget` and the retry stays owed. `job.json` then holds `retry_failed`,
+the status, `halt_reason` and `next_action` the job had when the retry was asked
+for. `resume --raise-limit LIMIT=N` makes the owed requests before anything
+else, with or without `--retry-failed`, and then applies the rule above, so a
+raised limit never completes a job whose retry was not made. The record is
+written before the first retry request and removed when the requests have been
+made or have stopped the job, so an interrupted `resume --retry-failed` loses
+neither the request nor the halt. To retry and raise a limit in one command on a
+job that is not paused, give both options:
+
+```bash
+pageledger resume jobs/book --retry-failed --raise-limit max_image_pages=120
+```
+
+`--raise-limit` alone is still refused on a job that is not paused, and so is
+the pair when no page is eligible.
+
+The command always says what it did: `retry_failed` in its JSON result lists
+`eligible_pages` and `requested_pages` and carries a `message`, which is also
+printed. When no page is eligible, the message says that nothing was requested
+again, and the job is left as it was.
 
 ## Policy and configuration
 
@@ -987,7 +1043,12 @@ compare the tiled reading with the literal one in each reading's own order: use
 
 A job pauses when a limit blocks at least one selected page that still needs a
 stage. If the last selected page finishes exactly at the limit, the job is
-`completed`.
+`completed`. `max_tokens` and `max_cost_usd` are thresholds checked between
+calls, so the response that takes usage past one of them is kept, and
+`usage` in `job.json` then exceeds the limit. If a page still needs a stage, the
+job pauses with `budget:max_tokens` or `budget:max_cost_usd` and
+`resume --raise-limit` continues it; if that response was for the last page, the
+job is `completed`.
 
 A job that reaches `max_attempt_pages`, `max_image_pages`, `max_local_image_pages`,
 `max_image_requests`, `max_tokens` or `max_cost_usd` ends with status `paused_budget`, keeping everything it has
@@ -1069,9 +1130,18 @@ image is evidence, not a reading. A page whose retry fails the same way is held
 as `provider_failure` for review, and the job goes on to its other pages. Any
 failure of the optional `second_opinion` witness holds only its page. An
 authentication failure (`MODEL_AUTH`, HTTP 401 or 403) or a quota
-failure (`MODEL_QUOTA`, HTTP 429) of the `image` stage, a partial output that
+failure (`MODEL_QUOTA`, HTTP 402) of the `image` stage, a partial output that
 kept text from any other failure, and an outcome the job cannot know still halt
 the job.
+
+`MODEL_RATE_LIMIT` and `MODEL_QUOTA` are different failures. A rate limit means
+the provider is taking requests too fast for now: the built-in `vision` adapter
+reports it for an HTTP 429 that outlasts its own waits, the job asks once more,
+and a page that is limited again is held while the job goes on. A quota failure
+means the account has nothing left to spend (HTTP 402, or a subscription
+reader's usage limit): no page after it would be read either, so the job halts.
+In both cases `resume --retry-failed` reads the pages later, in the same job;
+see [ask again for failed pages](#ask-again-for-failed-pages).
 A page the image reader declines (`MODEL_CONTENT_FILTERED`, `MODEL_RECITATION`),
 or whose reading runs past `max_tokens` (`MODEL_OUTPUT_TRUNCATED`), is not
 requested again: the same request buys the same answer, or the same toss of a
@@ -1086,8 +1156,8 @@ A page read in tiles follows the same rules, with two additions. A tile the
 model will not read (cut off, filtered, invalid, or empty where the layout
 found text) does not stop the page: the page completes with the other tiles
 and is held for `tile_failed`. A request that fails in a way a second request
-could repeat (timeout, network, unavailable, an HTTP error) stops the page at
-that tile. If no tile had been read yet, the page is requested once more like
+could repeat (timeout, network, unavailable, a rate limit, an HTTP error) stops
+the page at that tile. If no tile had been read yet, the page is requested once more like
 any other. Otherwise the tiles read so far are kept as the page's partial
 output, every tile sent is counted in `max_image_requests`, and the page is
 held as `provider_failure` while the job goes on to its other pages. The
@@ -1098,9 +1168,12 @@ counts against `max_image_requests`: tiles already read are not reused.
 
 Nothing is bought again without you. `resume` does not read a held page again:
 the page waits for `review`, where you can record a decision on it from the
-kept tiles and the source. To have the model read it again, start a new job for
-that page (`process SOURCE --pages N --config FILE --out NEW_DIR`); in 0.9 that
-reads and pays for every tile of the page again. A job that 0.8 halted after a
+kept tiles and the source. `resume --retry-failed` asks again for a held page
+that read nothing, every tile of a tiled page included. It does not ask again
+for a page some of whose tiles were read and paid for: to have the model read
+that page again, start a new job for it
+(`process SOURCE --pages N --config FILE --out NEW_DIR`); in 0.9 that reads and
+pays for every tile of the page again. A job that 0.8 halted after a
 single timeout is rebuilt and verified as it was recorded and stays halted; to
 read its remaining pages, start a new job for them.
 
@@ -1110,6 +1183,11 @@ read its remaining pages, start a new job for them.
 Its payload includes the absolute root, source SHA-256, full/selected page
 inventory, original configuration and hash, normalized policy, package hash,
 ordered child plans, attempt records, page selections/reviews, usage and status.
+While a retry asked for with `resume --retry-failed` is owed, it also holds
+`retry_failed`: the `status`, `halt_reason` and `next_action` the job had when
+the retry was asked for (see
+[ask again for failed pages](#ask-again-for-failed-pages)). The key is absent
+at any other time.
 The checksum detects inconsistent content. It does not establish authorship
 or prevent deliberate rewriting.
 
@@ -1153,10 +1231,10 @@ and `rapidocr` in local stages, the job retains that child and retries its
 unfinished pages once in a new child; completed pages are reused. The retry
 counts toward the existing attempt budget and requires unchanged package code.
 Paid and custom adapter uncertainty still stops all later calls. Typed provider
-failures and truncated output stop the queue. A second-opinion HTTP 429 that
-exhausts the vision adapter's bounded backoff instead leaves its page held as
-`provider_failure` and lets other pages continue; the rejected attempt remains
-in the ledger. Unknown cost or token usage still respects configured budgets.
+failures and truncated output stop the queue. A second-opinion failure, such as
+an HTTP 429 that outlasts the vision adapter's bounded backoff
+(`MODEL_RATE_LIMIT`), instead leaves its page held as `provider_failure` and
+lets other pages continue; the rejected attempt remains in the ledger. Unknown cost or token usage still respects configured budgets.
 Failed partial output is kept under `partials/` and linked in the report, but cannot be selected as the transcript.
 Missing image input evidence also stops the job and excludes that response from
 selection. The [checkpoint specification](checkpoint-spec.md) describes

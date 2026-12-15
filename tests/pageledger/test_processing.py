@@ -581,7 +581,9 @@ def test_token_budget_accumulates_across_local_and_ocr(setup):
     data = yaml.safe_load(setup[1].read_text())
     data["processing"]["limits"]["max_tokens"] = 35
     setup[1].write_text(yaml.safe_dump(data))
-    assert launch(setup)["status"] == "halted"
+    # The response that crosses the limit is kept; the limit stops the next page, and
+    # a higher one lets the job go on.
+    assert launch(setup)["status"] == "paused_budget"
     assert setup[3]["calls"] == [
         ("local_text", 1),
         ("local_text", 2),
@@ -589,7 +591,10 @@ def test_token_budget_accumulates_across_local_and_ocr(setup):
         ("local_ocr", 2),
     ]
     job = read_record(setup[2] / "job.json")
+    assert job["halt_reason"] == "budget:max_tokens"
     assert job["usage"]["tokens"] == 40
+    assert verify_job(setup[2])["status"] == "pass"
+    assert resume_job(setup[2], raise_limits={"max_tokens": 500})["status"] == "completed"
     assert verify_job(setup[2])["status"] == "pass"
 
 
@@ -1669,7 +1674,7 @@ def test_interrupted_builtin_local_stage_retries_only_unfinished_pages(setup, mo
 
 @pytest.mark.parametrize(
     "status",
-    [429, None],  # None: a subscription reader reports a usage limit without an HTTP status
+    [402, None],  # None: a subscription reader reports a usage limit without an HTTP status
 )
 def test_optional_quota_failure_holds_page_and_continues_other_pages(setup, monkeypatch, status):
     from pageledger.adapters import AdapterFailure

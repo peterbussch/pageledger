@@ -326,7 +326,7 @@ pageledger run book.pdf --adapter pdf_ocr --resumable --out runs/book/
 pageledger resume runs/book/
 pageledger inspect runs/book/
 pageledger verify runs/book/
-# For a halted document job, explicitly retry its latest failed adapter attempt:
+# Ask a document job again for the pages whose latest attempt failed with nothing read:
 pageledger resume jobs/book/ --retry-failed
 ```
 
@@ -340,12 +340,37 @@ name. A built-in adapter loads as always, but a custom one (`module:object`)
 runs only if its module is in a folder given with `--adapter-path`, outside the
 job or run, and the object is defined there. From these records only an adapter
 class or object (with `supports` and `extract`) is built, never a plain function.
-`--retry-failed` applies only to document jobs. It explicitly retries each latest
-halted page attempt whose record contains an `AdapterFailure`, including failures
-that plain `resume` leaves halted. The failed attempt and its files stay intact;
-the retry is a new recorded attempt, then remaining pages continue. Plain
-`resume` keeps the existing automatic recovery for unread `MODEL_AUTH` image
-failures. A retry that needs more budget pauses until the relevant limit is raised.
+`--retry-failed` and `--raise-limit` apply only to document jobs.
+`--retry-failed` asks again for a page when all of these hold:
+
+- no person has reviewed the page;
+- its latest attempt failed, and that attempt read nothing: it kept no text,
+  and for a page read in tiles no tile was read;
+- the failure is one a new request can end differently: `MODEL_TIMEOUT`,
+  `MODEL_EMPTY_RESPONSE`, `MODEL_RATE_LIMIT`, `MODEL_HTTP_ERROR`,
+  `MODEL_NETWORK_ERROR`, `MODEL_UNAVAILABLE`, `MODEL_QUOTA`, `MODEL_AUTH`, or an
+  adapter's subprocess that timed out (`TimeoutExpired`).
+
+It applies to a job that is `completed`, `paused_budget`, or `halted` on a
+stopped attempt, so it reads both the page a quota failure halted a job on and
+the pages a completed job holds as `provider_failure` after an outage. It never
+asks again for a page the reader declined or cut off (`MODEL_CONTENT_FILTERED`,
+`MODEL_RECITATION`, `MODEL_OUTPUT_TRUNCATED`), a page a person has reviewed, a
+page read in tiles some of which were read and paid for, or a request whose
+outcome is unknown. Each failed attempt and its files stay as they are; a retry
+is a new attempt beside them (`image-0002-retry-1`, then `-retry-2`).
+
+The result always says what the flag did. Its JSON has `retry_failed` with
+`eligible_pages`, `requested_pages` and a `message`, which is also printed. When
+no page is eligible the message says that nothing was requested, and the job is
+left as it was. A job that was halted stays halted, with the reason it had,
+unless every page its stopped stage did not read has now been read and no other
+stage still stops it. A retry a limit leaves no room for pauses the job with the
+retry still owed; `resume --raise-limit LIMIT=N` then makes it, with or without
+`--retry-failed`. On a job that is not paused, `--raise-limit` is accepted only
+together with `--retry-failed`, and only when a page is eligible. Plain `resume`
+still retries unread `MODEL_AUTH` image failures on its own. See
+[ask again for failed pages](processing-spec.md#ask-again-for-failed-pages).
 An adapter installed with pip is allowed by giving its own package folder, for
 example `.../site-packages/their_reader`; site-packages itself, or a folder above
 it, is refused. Otherwise `resume` refuses before anything changes. The same holds
@@ -518,8 +543,11 @@ The record is intact: every file matches what was recorded. This does not check 
 
 A failure names the file that does not match what was recorded.
 `verify` hashes current disk bytes on every invocation, without a session-cache
-shortcut. Document-job file hashes and retained image evidence checks use a
-bounded thread pool; findings stay in record order.
+shortcut. A job's raw files, config snapshots and retained page images are read
+by at most four threads, then compared in record order, so the same damaged job
+names the same file every time. A raw file or config snapshot that cannot be
+read at all is reported first, in path order, before any record is compared;
+the result is `fail` either way.
 
 For a job, `verify` checks the source, retained attempts, selections, and
 report, in whatever directory the job is now. A job that did not finish (its
@@ -537,10 +565,21 @@ source's recorded path fail. For a IIIF snapshot it also reports
 `iiif_snapshot_incomplete`, `iiif_record_changed` and `iiif_snapshot_grown` (see
 [durable job and attempts](processing-spec.md#durable-job-and-attempts)). See
 [deposit a job](share-and-cite.md#deposit-a-job).
-The job's JSON result also includes `page_coverage`: the selected-page count,
-pages with a verified completed image attempt, pages with a completed selected
-reading, pages whose latest attempt failed, and selected pages with no completed
-attempt.
+A passing job's JSON result also includes `page_coverage`, counted from the
+evidence that just verified. A failing result has no `page_coverage`.
+
+| Field | Meaning |
+|---|---|
+| `selected_pages` | How many pages the job selected. |
+| `pending_pages` | Page numbers that still wait for a stage: on a paused or halted job, the pages not yet read by `local_ocr`, `image` or another configured stage. |
+| `failed_pages` | Page numbers that wait for no stage, that no person has decided, and whose latest attempt did not complete: it failed, or its outcome is unknown. |
+| `completed_pages` | How many pages are neither pending nor failed: their latest attempt completed, or a person decided them, including pages a person called blank. |
+| `completed_image_pages` | Page numbers with a completed `image` attempt, also when that attempt's stage then stopped at a token or cost limit. A page listed here can also be in `failed_pages`, when a later attempt failed. |
+
+Every selected page is in exactly one of the three groups, so
+`completed_pages + len(failed_pages) + len(pending_pages) == selected_pages`,
+and no page is in both lists. The lists are in page order. Like every key of
+`--json` output, these are outside the [stability promise](stability.md).
 
 For a run, it checks that the files in the run directory agree with one another: manifest
 declarations, identifiers, hashes, page counts, raw and normalized references,
@@ -844,10 +883,10 @@ Configuration sections and defaults:
 | `schema.columns[].name` | string | Required. `type` is `string` (default), `integer`, or `number`; `required` is boolean (default false); `aliases` is a list of strings (default empty). |
 | `schema.checks[]` | list | Optional entries require `name` and `expression`; `tolerance` is a non-negative number (default 0). Expressions allow one `==` and `+`, `-`, `*` over declared numeric columns and numeric constants. |
 | `schema.quality.minimum_required_column_coverage`, `low_confidence_threshold` | numbers 0–1 | Optional grading floors. |
-| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage unless `start_stage: image`; `second_opinion` needs `image`; `image` needs `max_image_pages` and `local_image` needs `max_local_image_pages`, written out. See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
-| `processing.start_stage` | `local_text` or `image` | Defaults to `local_text`. `image` skips `local_text` and `local_ocr`, requires `processing.image` and positive `max_image_pages`, and refuses profiles for skipped stages. See [image-first jobs](processing-spec.md#policy-and-configuration). |
+| `processing.local_text`, `local_ocr`, `second_ocr`, `local_image`, `image`, `second_opinion` | stage mappings or null | Left out, `local_text` is chosen by the source (`pdf_text` for PDFs and page images, `text` otherwise) and cannot be `null`; `local_ocr` is `pdf_ocr` for PDFs and page images, and `null` turns OCR off; the other stages are off. Each stage has `adapter`, `adapter_options` (mapping, empty by default), and `prompt` (non-empty string). `second_ocr`, `local_image` and `image` need a `local_ocr` stage; `second_opinion` needs `image`; `image` needs `max_image_pages` and `local_image` needs `max_local_image_pages`, written out; 0 pauses the job before that stage (see [one budget](processing-spec.md#one-budget-for-the-job)). With `start_stage: image` this changes: `image` needs no `local_ocr`, `local_text` and `local_ocr` may be left out or `null`, a profile for `local_text`, `local_ocr`, `second_ocr`, `local_image` or `second_opinion` is refused, and `max_image_pages` must be positive. See [the ladder](processing-spec.md#the-ladder-a-second-ocr-engine-and-a-local-model). |
+| `processing.start_stage` | `local_text` or `image` | Defaults to `local_text`. `image` sends every page straight to the image reader: it requires `processing.image` and a positive `max_image_pages`, and refuses a profile for `local_text`, `local_ocr`, `second_ocr`, `local_image` or `second_opinion`, any `escalate_on` beyond `[hold]`, and `contest`. See [image-first jobs](processing-spec.md#policy-and-configuration). |
 | `processing.limits.max_attempt_pages`, `max_tokens`, `max_cost_usd` | non-negative integer, integer, number | No limit unless set. |
-| `processing.limits.max_image_pages` | non-negative integer | `0`. Must be positive for `start_stage: image`. |
+| `processing.limits.max_image_pages` | non-negative integer | `0`. An image stage needs it written out; written as 0 it pauses the job before the first image call. Must be positive for `start_stage: image`. |
 | `processing.limits.max_local_image_pages` | non-negative integer | `0`; accepted only with a `local_image` stage, and must then be positive. Not counted by `max_image_pages`. |
 | `processing.escalate_on` | list | `[hold]`. Adds `rough`, `disagreement` or `always` to what makes a page climb; must include `hold`, each once. See [climb on roughness and disagreement](processing-spec.md#climb-on-roughness-and-disagreement). |
 | `processing.lexicon` | mapping | Optional; `provider: pymorphy3` with `language: ru`, or `provider: wordlist` with `path`; `rough_below` (a share above 0, at most 1, default 1) only with the `rough` trigger. Needs the `rough` trigger or `contest`. |

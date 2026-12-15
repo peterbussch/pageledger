@@ -30,6 +30,7 @@ from .adapters import (
     named_by_record,
     trusted_endpoints,
 )
+from .budget import BudgetExceededError
 from .checkpoint import (
     Checkpoint,
     atomic_bytes,
@@ -256,6 +257,19 @@ def _load(root: Path) -> dict:
         for item in relocations
     ):
         raise ValueError("Document job relocations are invalid")
+    request = job.get(
+        "retry_failed", {"status": "completed", "halt_reason": None, "next_action": ""}
+    )
+    if (
+        not isinstance(request, dict)
+        or set(request) != RETRY_REQUEST_KEYS
+        or request["status"] not in {"completed", "halted", "paused_budget"}
+        or not isinstance(request["next_action"], str)
+        or not isinstance(request["halt_reason"], (str, type(None)))
+        or (request["status"] == "halted")
+        != str(request["halt_reason"]).startswith("attempt_stopped:")
+    ):
+        raise ValueError("Document job retry request is invalid")
     if job.get("config_sha256") != digest(job.get("config")):
         raise ValueError("Document job configuration changed")
     config = job["config"]
@@ -1291,6 +1305,11 @@ TRANSIENT_FAILURES = frozenset(
 NOT_ASKED_AGAIN = frozenset(
     {"MODEL_CONTENT_FILTERED", "MODEL_RECITATION", "MODEL_OUTPUT_TRUNCATED"}
 )
+# What `resume --retry-failed` asks again: a failure a new request can end differently,
+# once the provider answers, the quota is restored or the credential is repaired.
+RETRY_FAILED_CODES = TRANSIENT_FAILURES | {"MODEL_AUTH", "MODEL_QUOTA"}
+# The standing a job had when a retry was asked for, kept in job.json while it is owed.
+RETRY_REQUEST_KEYS = {"status", "halt_reason", "next_action"}
 
 
 def _attempt_allowance(job: dict) -> int:
@@ -1345,9 +1364,14 @@ def _effective_limits(limits: dict, history: list) -> dict:
     return effective
 
 
-def _raise_limits(job: dict, raised: dict[str, int | float]) -> None:
-    if job["status"] != "paused_budget":
-        raise ValueError("Limits can be raised only on a job paused by a budget limit")
+def _raise_limits(job: dict, raised: dict[str, int | float], *, retrying: bool = False) -> None:
+    """Record higher limits. A paused job goes on; with ``retrying``, a job that
+    `resume --retry-failed` is about to read pages of keeps its standing."""
+    if job["status"] != "paused_budget" and not retrying:
+        raise ValueError(
+            "Limits can be raised only on a job paused by a budget limit, or together "
+            "with --retry-failed when a page is eligible to retry"
+        )
     for key, value in raised.items():
         if key not in _RAISABLE_LIMITS:
             raise ValueError(
@@ -1365,7 +1389,10 @@ def _raise_limits(job: dict, raised: dict[str, int | float]) -> None:
         )
         job["limits"][key] = value
     job["limits_history"] = history
-    job.update(status="processing", halt_reason=None, next_action="Process selected source pages.")
+    if job["status"] == "paused_budget":
+        job.update(
+            status="processing", halt_reason=None, next_action="Process selected source pages."
+        )
 
 
 def _plan_stage(
@@ -1384,9 +1411,20 @@ def _plan_stage(
         item["stage"] != "local_text" for item in job["stages"]
     )
     stage_id = stage if first_text_batch else f"{stage}-{numbers[0]:04d}"
-    if retry:
-        stage_id += "-retry-1"
     existing = {item["stage_id"]: item for item in job["stages"]}
+    if retry:
+        # A page's retries count up: -retry-1, -retry-2. One that never started keeps
+        # its number, and is restarted under it.
+        count = 1
+        while any(
+            item["status"] != "not_started"
+            and (
+                name == f"{stage_id}-retry-{count}" or name.startswith(f"{stage_id}-retry-{count}-")
+            )
+            for name, item in existing.items()
+        ):
+            count += 1
+        stage_id += f"-retry-{count}"
     if stage_id in existing:
         original = stage_id
         # A stage that never started is not retried: its pages start afresh.
@@ -1739,6 +1777,23 @@ def _failure_action(job: dict, root: Path, stage: dict) -> str:
     return "retry_local"
 
 
+def _read_past_limit(job: dict, stage: dict, error: Exception) -> bool:
+    """A child that read every page it was given, then stopped on the job's token or cost limit.
+
+    Those limits are thresholds checked between calls, so the response that crosses one
+    is kept and its stage did its work. The limit then stops the next page, if there is one.
+    """
+    if not isinstance(error, BudgetExceededError):
+        return False
+    outcomes = [
+        attempt["outcome"]
+        for page in job["pages"]
+        for attempt in page["attempts"]
+        if attempt["run_path"] == stage["run_path"]
+    ]
+    return len(outcomes) == len(stage["pages"]) and set(outcomes) == {"completed"}
+
+
 def _nothing_read(attempt: dict) -> bool:
     """A failed request kept no reading: no partial output, or only the image it sent.
 
@@ -1853,7 +1908,16 @@ def _execute_stages(
         _publish(job, root)
         return False
     _refresh(job, root)
-    actions = [(stage, error, _failure_action(job, root, stage)) for stage, error in failed]
+    actions = [
+        (
+            stage,
+            error,
+            "continue"
+            if _read_past_limit(job, stage, error)
+            else _failure_action(job, root, stage),
+        )
+        for stage, error in failed
+    ]
     stuck = [item for item in actions if item[2] in {"halt", "retry_local"}]
     if stuck:
         stage, error, action = stuck[0]
@@ -1877,12 +1941,17 @@ def _execute_stages(
 def _retry(
     job: dict, root: Path, stages: list[dict], adapter_path: Path | None, concurrent: int
 ) -> bool:
-    """Request the pages of stages that failed transiently once more, within the budget."""
+    """Request the pages of failed stages once more, within the budget.
+
+    The caller decides what the job's standing is afterwards: this clears it only
+    for the time the retries run.
+    """
     # A tiled page is read again whole: every tile of its plan is requested again.
     requests = sum(stage.get("tiles", {}).get("count", 1) for stage in stages)
     reason = _budget_reason(job, stages[0]["stage"], len(stages), requests)
     if reason:
-        # Nothing is planned: resume finds the retry still owed (_owed_retries).
+        # Nothing is planned: resume finds the retry still owed (_owed_retries, or the
+        # request `resume --retry-failed` left in job.json).
         _stop_for_budget(job, reason)
         return False
     job.update(status="processing", halt_reason=None)
@@ -1938,39 +2007,168 @@ def _halted_auth_stages(job: dict) -> list[dict]:
     return result
 
 
-def _halted_adapter_failure_stages(job: dict) -> list[dict]:
-    """Latest halted page attempts with a typed adapter failure, one page per retry plan."""
-    pages = {page["page_number"]: page for page in job["pages"]}
-    stages = job["stages"]
+def _refuse_changed_package(job: dict) -> None:
+    """A job is continued only by the PageLedger code that wrote it. Called before any
+    request is planned, so a job another build wrote is left exactly as it was."""
+    if job["package_sha256"] != _package_code_sha256():
+        raise ValueError("Document processing implementation changed; refusing pending work")
+
+
+def _superseded(job: dict, stage: dict, number: int) -> bool:
+    """Whether a later stage that started reads this page again at the same rung."""
+    later = job["stages"][job["stages"].index(stage) + 1 :]
+    return any(
+        other["stage"] == stage["stage"]
+        and number in other["pages"]
+        and other["status"] != "not_started"
+        for other in later
+    )
+
+
+def _retry_failed_stages(job: dict) -> list[dict]:
+    """The reads `resume --retry-failed` requests again, one page each.
+
+    A page is eligible when no person has reviewed it and its latest attempt failed
+    with nothing read, in a way a new request can end differently: a code in
+    RETRY_FAILED_CODES, or an adapter's subprocess that timed out. That leaves out a
+    refusal or a cut-off reading (NOT_ASKED_AGAIN), a page read in tiles some of which
+    were paid for, and a request whose outcome is unknown.
+    """
+    stages = {stage["stage_id"]: stage for stage in job["stages"]}
     result: list[dict] = []
-    for index, stage in enumerate(stages):
+    for page in job["pages"]:
+        if page.get("review") or not page["attempts"]:
+            continue
+        attempt = page["attempts"][-1]
+        failure = attempt.get("failure") or {}
+        stage = stages[attempt["attempt_id"].split(":")[0]]
+        if (
+            attempt["outcome"] == "failed"
+            and (
+                failure.get("code") in RETRY_FAILED_CODES or failure.get("type") == "TimeoutExpired"
+            )
+            and _nothing_read(attempt)
+            and not _superseded(job, stage, page["page_number"])
+        ):
+            result.append({**stage, "pages": [page["page_number"]]})
+    return result
+
+
+def _stops(job: dict, root: Path) -> list[dict]:
+    """Halted stages that still stop the job.
+
+    A stage stops the job while a page's latest attempt at its rung is the one it
+    made, and that attempt is uncertain or failed in a way the job does not go on
+    past. A stage that kept no plan stops it too.
+    """
+    pages = {page["page_number"]: page for page in job["pages"]}
+    result: list[dict] = []
+    for stage in job["stages"]:
         if stage["status"] != "halted":
             continue
-        for number in stage["pages"]:
-            page = pages[number]
-            attempt = next(
-                (
-                    item
-                    for item in reversed(page["attempts"])
-                    if item["run_path"] == stage["run_path"]
-                ),
-                None,
-            )
-            if (
-                attempt is None
-                or attempt["outcome"] != "failed"
-                or (attempt.get("failure") or {}).get("type") != "AdapterFailure"
-            ):
-                continue
-            later = any(
-                other["stage"] == stage["stage"]
-                and number in other["pages"]
-                and other["status"] != "not_started"
-                for other in stages[index + 1 :]
-            )
-            if not later:
-                result.append({**stage, "pages": [number]})
+        if not (_safe(root, stage["run_path"]) / "checkpoint.json").exists():
+            result.append(stage)
+            continue
+        unread = [
+            attempt
+            for number in stage["pages"]
+            if not _superseded(job, stage, number)
+            for attempt in pages[number]["attempts"]
+            if attempt["run_path"] == stage["run_path"] and attempt["outcome"] != "completed"
+        ]
+        if any(attempt["outcome"] != "failed" for attempt in unread) or (
+            unread and _failure_action(job, root, stage) in {"halt", "retry_local"}
+        ):
+            result.append(stage)
     return result
+
+
+def _halt_resolved(job: dict, root: Path, halt_reason: str) -> bool:
+    """Whether retries resolved the stop a job was halted for.
+
+    Every page the stopped stage did not read has since been read at that rung, and
+    no stage still stops the job. A halt that names no stage is never resolved here.
+    """
+    stopped_id = halt_reason.split(":")[1] if halt_reason.startswith("attempt_stopped:") else None
+    stopped = next((stage for stage in job["stages"] if stage["stage_id"] == stopped_id), None)
+    if stopped is None:
+        return False
+    unread = [
+        page
+        for page in job["pages"]
+        if any(
+            attempt["run_path"] == stopped["run_path"] and attempt["outcome"] != "completed"
+            for attempt in page["attempts"]
+        )
+    ]
+    read_since = all(
+        [attempt for attempt in page["attempts"] if attempt["stage"] == stopped["stage"]][-1][
+            "outcome"
+        ]
+        == "completed"
+        for page in unread
+    )
+    return bool(unread) and read_since and not _stops(job, root)
+
+
+def _retry_request_refusal(job: dict) -> str | None:
+    """Why `resume --retry-failed` does not apply to a job as it stands, if it does not."""
+    if job["status"] == "processing":
+        return "this job was interrupted, and resume continues it first"
+    if any(stage["status"] in {"planned", "running"} for stage in job["stages"]):
+        return "a stage of this job was interrupted and is not settled"
+    reason = str(job.get("halt_reason"))
+    if job["status"] == "halted" and not reason.startswith("attempt_stopped:"):
+        return f"this job is halted for a reason a retry cannot resolve ({reason})"
+    if job["status"] == "halted" and any(
+        stage["status"] == "not_started"
+        and reason.startswith(f"attempt_stopped:{stage['stage_id']}:")
+        for stage in job["stages"]
+    ):
+        return "a stage of this job could not start, and resume starts it again first"
+    return None
+
+
+def _restore_standing(job: dict, request: dict) -> None:
+    job.update({key: request[key] for key in sorted(RETRY_REQUEST_KEYS)})
+
+
+def _retry_requested(job: dict, root: Path, adapter_path: Path | None) -> bool:
+    """Make the requests a `resume --retry-failed` still owes. False when the job stops here.
+
+    The request stays in job.json while a raisable limit or a stage that could not
+    start holds it back, so the next resume makes it. Otherwise it ends here: a job
+    that was halted stays halted, for the reason it had, unless its stop is resolved.
+    """
+    groups: dict[str, list[dict]] = {}
+    for stage in _retry_failed_stages(job):
+        groups.setdefault(stage["stage"], []).append(stage)
+    for name, stages in groups.items():
+        if not _retry(job, root, stages, adapter_path, _batching(job, name)[1]):
+            return _retry_stopped(job)
+    request = job.pop("retry_failed")
+    if request["status"] == "halted" and not _halt_resolved(job, root, request["halt_reason"]):
+        _restore_standing(job, request)
+        return False
+    return True
+
+
+def _retry_stopped(job: dict) -> bool:
+    """Settle a retry request after a retry did not run, or stopped the job. Always False."""
+    reason = str(job.get("halt_reason"))
+    never_started = any(
+        stage["status"] == "not_started"
+        and reason.startswith(f"attempt_stopped:{stage['stage_id']}:")
+        for stage in job["stages"]
+    )
+    if job["status"] == "paused_budget" or never_started:
+        return False
+    request = job.pop("retry_failed")
+    # Unknown paid usage refused the request before it was made: nothing changed. A job
+    # that was halted keeps the reason it had; any other job takes the new stop.
+    if reason.startswith("budget:") or request["status"] == "halted":
+        _restore_standing(job, request)
+    return False
 
 
 def _owed_retries(job: dict, root: Path) -> list[dict]:
@@ -1996,11 +2194,12 @@ def _owed_retries(job: dict, root: Path) -> list[dict]:
 
 
 def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
-    if job["package_sha256"] != _package_code_sha256():
-        raise ValueError("Document processing implementation changed; refusing pending work")
+    _refuse_changed_package(job)
     for stage in job["stages"]:
         if stage["status"] in {"planned", "running"}:
             if not _execute(job, root, stage, adapter_path):
+                if "retry_failed" in job:
+                    _retry_stopped(job)
                 return _publish(job, root)
     _refresh(job, root)
     owed = _owed_retries(job, root)
@@ -2008,6 +2207,8 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
         concurrent = _batching(job, owed[0]["stage"])[1]
         if not _retry(job, root, owed, adapter_path, concurrent):
             return _publish(job, root)
+    if "retry_failed" in job and not _retry_requested(job, root, adapter_path):
+        return _publish(job, root)
     for name in ladder(job["policy"]):
         if job["policy"][name] is None:
             continue
@@ -2059,19 +2260,8 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                 # pages never started still go to this stage.
                 groups = [numbers for numbers in batch if numbers not in started] + groups
             if stop:
-                pending = any(
-                    page["next_action"] == name
-                    or (
-                        benchmark
-                        and benchmark["stage"] == name
-                        and page["page_number"] % benchmark["every_nth_page"] == 0
-                        and not any(attempt["stage"] == name for attempt in page["attempts"])
-                    )
-                    for page in job["pages"]
-                )
-                if pending:
-                    _stop_for_budget(job, stop)
-                    return _publish(job, root)
+                _stop_for_budget(job, stop)
+                return _publish(job, root)
     job["status"] = "completed"
     job["next_action"] = _review_next_action(job)
     return _publish(job, root)
@@ -2164,43 +2354,91 @@ def _resume_job(
         )
         # Refuse changes in any retained attempt before starting a pending one.
         _refresh(job, root)
+        owed = "retry_failed" in job
+        refusal = _retry_request_refusal(job) if retry_failed and not owed else None
+        eligible = _retry_failed_stages(job) if retry_failed or owed else []
+        known = {stage["stage_id"] for stage in job["stages"]}
+        request = None
+        if retry_failed and not owed and refusal is None and eligible:
+            _refuse_changed_package(job)
+            request = {key: job[key] for key in sorted(RETRY_REQUEST_KEYS)}
         if raise_limits:
-            _raise_limits(job, raise_limits)
-        attempt_stopped = job["status"] == "halted" and str(job.get("halt_reason")).startswith(
-            "attempt_stopped:"
+            _raise_limits(job, raise_limits, retrying=request is not None)
+        if request is not None:
+            # Kept in job.json from before the first call until it is settled, so an
+            # interruption or a budget pause loses neither the request nor the halt.
+            job["retry_failed"] = request
+            job.update(status="processing", halt_reason=None)
+        result = _resume(job, root, adapter_path)
+        if retry_failed:
+            result["retry_failed"] = _retry_report(job, known, eligible, refusal)
+        return result
+
+
+def _resume(job: dict, root: Path, adapter_path: Path | None) -> dict:
+    """Continue a checked job from its standing: restart, retry what resume retries, go on."""
+    if job["status"] == "halted" and str(job.get("halt_reason")).startswith("attempt_stopped:"):
+        stopped_id = str(job["halt_reason"]).split(":")[1]
+        if any(
+            stage["stage_id"] == stopped_id and stage["status"] == "not_started"
+            for stage in job["stages"]
+        ):
+            # Nothing was sent: its pages are planned again from where they stand.
+            job.update(status="processing", halt_reason=None)
+            return _continue(job, root, adapter_path)
+        stopped = [stage for stage in job["stages"] if stage["status"] == "halted"]
+        auth = _halted_auth_stages(job)
+        if auth:
+            _refuse_changed_package(job)
+            standing = {key: job[key] for key in sorted(RETRY_REQUEST_KEYS)}
+            concurrent = _batching(job, auth[0]["stage"])[1]
+            if not _retry(job, root, auth, adapter_path, concurrent):
+                return _publish(job, root)
+            if _stops(job, root):
+                # Another stage still stops the job: its halt is not this retry's to clear.
+                _restore_standing(job, standing)
+                return _publish(job, root)
+            return _continue(job, root, adapter_path)
+        if stopped and _retry_local(job, root, stopped[-1], adapter_path):
+            return _continue(job, root, adapter_path)
+    if job["status"] != "processing":
+        return _publish(job, root)
+    return _continue(job, root, adapter_path)
+
+
+def _retry_report(job: dict, known: set[str], eligible: list[dict], refusal: str | None) -> dict:
+    """What `resume --retry-failed` did, for the command's result: it never passes in silence."""
+    requested = sorted(
+        number
+        for item in eligible
+        for number in item["pages"]
+        if any(
+            stage["stage_id"] not in known
+            and stage["stage"] == item["stage"]
+            and number in stage["pages"]
+            and stage["status"] != "not_started"
+            for stage in job["stages"]
         )
-        if attempt_stopped:
-            stopped_id = str(job["halt_reason"]).split(":")[1]
-            if any(
-                stage["stage_id"] == stopped_id and stage["status"] == "not_started"
-                for stage in job["stages"]
-            ):
-                # Nothing was sent: its pages are planned again from where they stand.
-                job.update(status="processing", halt_reason=None)
-                return _continue(job, root, adapter_path)
-        if job["status"] == "halted" and retry_failed:
-            retry_groups: dict[str, list[dict]] = {}
-            for stage in _halted_adapter_failure_stages(job):
-                retry_groups.setdefault(stage["stage"], []).append(stage)
-            if retry_groups:
-                for name, stages in retry_groups.items():
-                    concurrent = _batching(job, name)[1]
-                    if not _retry(job, root, stages, adapter_path, concurrent):
-                        return _publish(job, root)
-                return _continue(job, root, adapter_path)
-        if attempt_stopped:
-            stopped = [stage for stage in job["stages"] if stage["status"] == "halted"]
-            auth = _halted_auth_stages(job)
-            if auth:
-                concurrent = _batching(job, auth[0]["stage"])[1]
-                if not _retry(job, root, auth, adapter_path, concurrent):
-                    return _publish(job, root)
-                return _continue(job, root, adapter_path)
-            if stopped and _retry_local(job, root, stopped[-1], adapter_path):
-                return _continue(job, root, adapter_path)
-        if job["status"] != "processing":
-            return _publish(job, root)
-        return _continue(job, root, adapter_path)
+    )
+    pages = sorted(number for item in eligible for number in item["pages"])
+    if refusal:
+        message = f"--retry-failed was not applied: {refusal}."
+    elif not pages:
+        message = (
+            "No page was eligible to retry, so nothing was requested again. --retry-failed "
+            "asks again for a page no person has reviewed whose latest attempt failed with "
+            "nothing read: a timeout, an empty or rate-limited response, a network, HTTP or "
+            "availability error, an exhausted quota or a refused credential."
+        )
+    else:
+        message = f"Requested again: {len(requested)} of {len(pages)} eligible pages."
+        if "retry_failed" in job:
+            message += (
+                " The rest are still owed: resume requests them first, once the job can go on."
+            )
+        elif len(requested) < len(pages):
+            message += " The job stopped before the others."
+    return {"eligible_pages": pages, "requested_pages": requested, "message": message}
 
 
 def _job_configs(job: dict, root: Path) -> list[Any]:
@@ -2472,53 +2710,35 @@ def verify_job(job_dir: Path) -> dict:
         return _verify_job(job_dir)
 
 
-def _page_coverage(job: dict, root: Path, *, verified: bool = False) -> dict[str, Any]:
-    """Summarize attempts; count image outputs only after their child runs verify."""
-    verified_stages = {
-        stage["stage_id"]
-        for stage in job["stages"]
-        if verified
-        and stage["status"] == "completed"
-        and (_safe(root, stage["run_path"]) / "manifest.json").is_file()
-    }
-    configured = {name for name in ladder(job["policy"]) if job["policy"].get(name) is not None}
-    completed_pages = 0
-    completed_image_pages = []
-    failed_pages = []
-    pending_pages = []
+def _page_coverage(job: dict) -> dict[str, Any]:
+    """Where each selected page stands, for a job whose evidence has just verified.
+
+    Every page is in exactly one of three groups. It is pending while it waits for
+    a stage. Otherwise it is failed when no person has decided it and its latest
+    attempt did not complete, with a failure or an unknown outcome. Every other
+    page is completed: read, or settled by a person, who may have called it blank.
+    """
+    configured = {name for name in ladder(job["policy"]) if job["policy"][name] is not None}
+    pending, failed, image = [], [], []
     for page in job["pages"]:
         attempts = page["attempts"]
-        completed = {
-            attempt["attempt_id"] for attempt in attempts if attempt["outcome"] == "completed"
-        }
-        if page.get("selected_attempt") in completed and page["next_action"] not in configured:
-            completed_pages += 1
-        if not any(attempt["outcome"] == "completed" for attempt in attempts):
-            pending_pages.append(page["page_number"])
-        if attempts and attempts[-1]["outcome"] == "failed":
-            failed_pages.append(page["page_number"])
-        if any(
-            attempt["stage"] == "image"
-            and attempt["outcome"] == "completed"
-            and attempt["attempt_id"].split(":", 1)[0] in verified_stages
-            and attempt.get("raw_artifact")
-            and attempt.get("raw_sha256")
-            for attempt in attempts
-        ):
-            completed_image_pages.append(page["page_number"])
+        if page["next_action"] in configured:
+            pending.append(page["page_number"])
+        elif not page.get("review") and attempts and attempts[-1]["outcome"] != "completed":
+            failed.append(page["page_number"])
+        if any(a["stage"] == "image" and a["outcome"] == "completed" for a in attempts):
+            image.append(page["page_number"])
     return {
-        "selected_pages": len(job["selected_pages"]),
-        "completed_image_pages": sorted(completed_image_pages),
-        "completed_pages": completed_pages,
-        "failed_pages": sorted(failed_pages),
-        "pending_pages": sorted(pending_pages),
+        "selected_pages": len(job["pages"]),
+        "completed_image_pages": image,
+        "completed_pages": len(job["pages"]) - len(pending) - len(failed),
+        "failed_pages": failed,
+        "pending_pages": pending,
     }
 
 
 def _verify_job(job_dir: Path) -> dict:
     root = job_dir.expanduser().resolve()
-    job: dict | None = None
-    evidence_verified = False
     try:
         job = _load(root)
         if job["status"] == "processing":
@@ -2529,7 +2749,6 @@ def _verify_job(job_dir: Path) -> dict:
                 "reason": "unfinished",
                 "job_id": job["job_id"],
                 "out_dir": str(root),
-                "page_coverage": _page_coverage(job, root),
                 "error": "This job did not finish: it was interrupted, or it is still running. "
                 f"Run `pageledger resume {shlex.quote(str(root))}` to finish it, then verify again."
                 + _named_code_caution(job, root),
@@ -2539,7 +2758,6 @@ def _verify_job(job_dir: Path) -> dict:
         _refresh(job, root, materialize=False)
         if before != [_derived(p) for p in job["pages"]]:
             raise ValueError("Job selections disagree with retained evidence")
-        evidence_verified = True
         from .document_report import build_document_report, verify_document_report
 
         report = verify_document_report(root)
@@ -2558,7 +2776,8 @@ def _verify_job(job_dir: Path) -> dict:
             "job_id": job["job_id"],
             "out_dir": str(root),
             "warnings": warnings,
-            "page_coverage": _page_coverage(job, root, verified=True),
+            # Only a passing result has it: a job that fails may be rebuilt part-way.
+            "page_coverage": _page_coverage(job),
         }
         if job["status"] in ("halted", "failed"):
             # An intact record of a job that stopped is still a pass; say that it stopped.
@@ -2566,10 +2785,4 @@ def _verify_job(job_dir: Path) -> dict:
             result["job_next_action"] = job.get("next_action")
         return result
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        result = {"status": "fail", "out_dir": str(root), "error": str(exc)}
-        if isinstance(job, dict):
-            try:
-                result["page_coverage"] = _page_coverage(job, root, verified=evidence_verified)
-            except (ValueError, OSError, KeyError, TypeError):
-                pass
-        return result
+        return {"status": "fail", "out_dir": str(root), "error": str(exc)}

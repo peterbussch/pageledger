@@ -723,12 +723,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="LIMIT=VALUE",
-        help="Raise a processing limit of a document job paused by it, e.g. max_attempt_pages=50",
+        help="Raise a processing limit of a document job paused by it, e.g. max_attempt_pages=50; "
+        "with --retry-failed, also of a job that has a page to retry",
     )
     resume_parser.add_argument(
         "--retry-failed",
         action="store_true",
-        help="Retry halted document-job pages with a recorded adapter failure",
+        help="Ask again for document-job pages no person has reviewed whose latest attempt "
+        "failed with nothing read, in a way a new request can change; says what it requested",
     )
     resume_parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Print the result as JSON"
@@ -1608,6 +1610,8 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     elif job and result.get("report"):
+        if "retry_failed" in result:
+            print(result["retry_failed"]["message"])
         _print_job_summary(args.run_dir)
         _print_language_advice(args.run_dir, args)
     else:

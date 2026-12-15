@@ -44,7 +44,12 @@ _FILE_HASHES: ContextVar[dict[str, str] | None] = ContextVar(
 
 
 def _sha256(path: Path) -> str:
-    """Hash the current file bytes; verification never trusts a session cache."""
+    """Return the hash of the file's bytes as this verification read them from disk.
+
+    Inside ``_use_file_hashes`` the answer comes from the map that
+    ``_parallel_file_hashes`` filled in this same call. Outside it the file is read here.
+    Neither path uses the processing session's cache, which outlives one call.
+    """
     hashes = _FILE_HASHES.get()
     key = str(path)
     if hashes is not None and key in hashes:

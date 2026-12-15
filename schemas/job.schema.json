@@ -1031,6 +1031,17 @@
             "additionalProperties": false
           }
         },
+        "retry_failed": {
+          "type": "object",
+          "description": "A retry asked for with resume --retry-failed that is still owed: the standing the job had when it was asked. Present from before the first retry request until every eligible page has been asked again or the job stops; absent otherwise.",
+          "required": ["status", "halt_reason", "next_action"],
+          "properties": {
+            "status": {"enum": ["completed", "halted", "paused_budget"]},
+            "halt_reason": {"type": ["string", "null"]},
+            "next_action": {"type": "string"}
+          },
+          "additionalProperties": false
+        },
         "relocations": {
           "type": "array",
           "description": "Each change review-job or adjudicate made to the job in a directory other than root, the one it was written in, oldest first. Absent until such a change.",
