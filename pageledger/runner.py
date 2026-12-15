@@ -41,6 +41,7 @@ from .artifacts import (
     build_rerun_manifest,
     build_route_map,
     read_jsonl,
+    reads_spread_cuts,
     render_audit_markdown,
     write_json,
     write_jsonl,
@@ -361,6 +362,7 @@ def resume(
     *,
     adapter_path: Path | None = None,
     trust_endpoints: Iterable[str] | None = None,
+    _spread_split: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Continue verified pending work in place; never repeat an ambiguous request."""
     from .checkpoint import Checkpoint, read_record, writer_lock
@@ -426,6 +428,7 @@ def resume(
                 log_level=job["log_level"],
                 adapter_path=adapter_path,
                 _checkpoint=checkpoint,
+                _spread_split=_spread_split,
             )
 
 
@@ -523,6 +526,13 @@ def _run_pages(
                 "sha256": spread_input_record["sha256"],
                 "pages": spread_input_record["pages"],
             }
+            # The run kept only its own rows. The job that resumes it passes the whole
+            # map, whose hash covers the PDF's page count.
+            if (
+                _spread_split is not None
+                and _spread_split.get("sha256") == spread_input_record["sha256"]
+            ):
+                spread_map["source_page_count"] = _spread_split["source_page_count"]
             _spread_source_sha256 = recovered_input["sha256"]
             spread_output_count = recovered_input["page_count"]
     elif spread_map is not None:
@@ -756,18 +766,12 @@ def _run_pages(
                 if source in images:
                     source_sha256 = images[source].sha256
                 elif spread_map is not None:
-                    from .spread_split import read_verified, verify_page_sizes
+                    from .spread_split import read_verified
 
                     data, source_sha256 = (
                         cache.source_bytes(source, _spread_source_sha256)
                         if cache is not None
                         else read_verified(source, _spread_source_sha256)
-                    )
-                    verify_page_sizes(
-                        data,
-                        spread_map,
-                        source_sha256=source_sha256,
-                        cache=cache,
                     )
                     spread_data_by_path[source] = data
                 else:
@@ -887,21 +891,28 @@ def _run_pages(
         input_paths, input_entries, documents, strict=True
     ):
         if isinstance(input_entry.get("spread_split"), dict):
+            from .spread_split import CutError, renderer_version, verify_page_sizes
             from .spread_split import image_source as spread_image_source
-            from .spread_split import renderer_version, verify_page_sizes
 
             source = Path(input_entry["path"])
             readable = readable_sources.get(source, input_path)
             split_input = input_entry["spread_split"]
             source_data = spread_data_by_path.get(input_path)
             if source_data is None:
+                # A recovered run reads its source again. Nothing is sent before the
+                # cuts exist, so a failed read leaves the run as it was.
                 from .spread_split import read_verified
 
-                source_data, _actual_sha256 = (
-                    cache.source_bytes(readable, input_entry["sha256"])
-                    if cache is not None
-                    else read_verified(readable, input_entry["sha256"])
-                )
+                try:
+                    source_data, _actual_sha256 = (
+                        cache.source_bytes(readable, input_entry["sha256"])
+                        if cache is not None
+                        else read_verified(readable, input_entry["sha256"])
+                    )
+                except OSError as exc:
+                    raise CutError(f"Cannot read input file '{readable}': {exc}") from exc
+                except ValueError as exc:
+                    raise CutError(str(exc)) from exc
             settings_value = spread_settings
             if settings_value is None:
                 if spread_map is None:
@@ -909,9 +920,14 @@ def _run_pages(
                 settings_value = {
                     key: spread_map[key] for key in ("aspect_threshold", "order", "dpi", "max_side")
                 }
+            # With the PDF's page count the check covers the whole source under the key
+            # every stage of a job shares, so a job session asks pdfinfo once.
+            geometry = {**settings_value, **split_input}
+            if spread_map is not None and "source_page_count" in spread_map:
+                geometry["source_page_count"] = spread_map["source_page_count"]
             verify_page_sizes(
                 source_data,
-                {**settings_value, **split_input},
+                geometry,
                 source_sha256=input_entry["sha256"],
                 cache=cache,
             )
@@ -935,15 +951,20 @@ def _run_pages(
             path, sha256 = _carriers.enter_context(carrier(split_images, carried))
             if recovery_job is None:
                 input_entry["carrier"] = {"sha256": sha256, "derived": True, "pages": carried}
-            elif input_entry.get("carrier", {}).get("sha256") != sha256:
+            elif input_entry.get("carrier", {}).get("sha256") != sha256 or _cuts_differ(
+                _checkpoint, document, split_images
+            ):
                 recorded = split_input.get("renderer")
                 current = renderer_version()
                 if recorded != current:
-                    raise ValueError(
+                    raise CutError(
                         f"This stage was cut with {recorded}; this machine has {current}. "
-                        f"Finish it with that Poppler."
+                        "Finish it with the Poppler that cut it"
                     )
-                raise ValueError("Recovery spread carrier differs from the recorded one")
+                raise CutError(
+                    f"This stage's pages were cut again with {current} and the cuts differ "
+                    "from the recorded ones"
+                )
             carrier_paths[source] = path
             continue
         if input_entry.get("kind") != KIND:
@@ -1235,7 +1256,9 @@ def _run_pages(
             _build_quality_entry(
                 schema_version=config.schema_version,
                 page=page,
-                source=readable,
+                # A page read through a carrier is an image: the archival file is not
+                # opened again, and a cut page's number is not a PDF page number.
+                source=None if source in image_documents else readable,
                 result=result,
                 adapter=adapter,
                 parent_quality=(parent_quality_by_page or {}).get(page_id),
@@ -1480,6 +1503,7 @@ def _run_pages(
         run_depth=run_depth,
         grades={entry["page_id"]: entry["grade"] for entry in quality_entries},
         escalation=rerun_escalation,
+        spread_stage=reads_spread_cuts(input_entries),
     )
     write_yaml(out_dir / "rerun-manifest.yml", rerun_manifest)
 
@@ -1584,6 +1608,18 @@ def rerun(
         raise ValueError(f"No manifest.json found in {parent}; not a run directory")
     if not rerun_path.is_file():
         raise ValueError(f"No rerun-manifest.yml found in {parent}")
+    try:
+        declared = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        declared = None  # verification below reports a manifest it cannot read
+    if isinstance(declared, dict) and reads_spread_cuts(declared.get("inputs")):
+        # A rerun is given the archival PDF and no carrier, so it would read whole PDF
+        # pages under the cut pages' numbers. Refused before anything else is weighed.
+        raise ValueError(
+            f"{parent} is a stage run of a spread job. Its pages are cuts of PDF pages, "
+            "which only the job can make again, so it cannot be rerun on its own. Read "
+            "its pages again through the job: pageledger resume JOB_DIR"
+        )
     from .verify import verify_run
 
     parent_verification = verify_run(parent)
@@ -2165,6 +2201,25 @@ def _build_provenance_entry(
             else {}
         ),
     }
+
+
+def _cuts_differ(checkpoint: Any | None, document: dict[str, Any], images: ImageSource) -> bool:
+    """Whether a page this run already finished was read from another cut than this one.
+
+    A carrier takes a PNG's pixel data and none of its other chunks, so two Poppler
+    builds can write different cuts that make the same carrier.
+    """
+    if checkpoint is None:
+        return False
+    for page in document["pages"]:
+        completion = checkpoint.records.get(page["page_id"], {}).get("completion")
+        if not isinstance(completion, dict):
+            continue
+        recorded = completion["provenance"]["source"].get("spread", {}).get("image")
+        cut = images.pages[page["page_number"] - 1]
+        if recorded is not None and cut.data is not None and recorded["sha256"] != cut.sha256:
+            return True
+    return False
 
 
 def _source_detail(

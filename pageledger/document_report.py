@@ -801,6 +801,11 @@ def _sorted_pages(report: dict) -> tuple[list[dict], list[dict], list[dict], lis
     return held, pending, reviewed, [page for page in pages if id(page) not in settled]
 
 
+def _count(number: int, noun: str) -> str:
+    """A count with its noun in the right number: `1 page`, `3 pages`."""
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
 def summary_lines(report: dict) -> list[str]:
     """The report's opening: what happened, where the pages stand, and what to do now."""
     counts = report["counts"]
@@ -822,16 +827,19 @@ def summary_lines(report: dict) -> list[str]:
         spread_pages = sum(row["half"] != "single" for row in spread["pages"]) // 2
         order = "left page first" if spread["order"] == "ltr" else "right page first"
         details.append(
-            f"Source: {counts['source_pdf_pages']} PDF pages read as {counts['source_pages']} "
-            f"pages: {spread_pages} two-page spreads cut at the middle, {order}."
+            f"The PDF has {_count(counts['source_pdf_pages'], 'page')}, read here as "
+            f"{_count(counts['source_pages'], 'page')}: "
+            f"{_count(spread_pages, 'two-page spread')} cut at the middle, {order}."
         )
     for entry in report.get("selection_history", []):
         ranges = _page_numbers([{"page_number": number} for number in entry["added"]])
         details.append(
             f"Pages added on {entry['at'].split('T', 1)[0]}: {ranges} "
-            f"({entry['before']['selected_pages']} pages before)."
+            f"({_count(entry['before']['selected_pages'], 'page')} before)."
         )
-    lines[4:4] = details
+    if details:
+        # Each is its own paragraph, and a blank line keeps the list below out of the last.
+        lines[4:4] = [line for detail in details for line in (detail, "")]
     if held:
         groups = _grouped(held, lambda page: _group_keys(report, page))
         several = sum(len(items) for _, items in groups) > len(held)

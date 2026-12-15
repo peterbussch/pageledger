@@ -14,21 +14,38 @@ older jobs and runs remain readable.
 - `resume --add-pages RANGE` extends a completed or budget-paused job under its
   original source and policy. `selection_history` binds each expansion to the
   prior selection, stage plans and disk-verified readings. It can be combined
-  with `--raise-limit`; halted jobs and jobs with an owed retry are refused.
+  with `--raise-limit`, and the same command typed again after an interruption
+  finishes the job without raising the limit twice. Halted jobs, jobs with an
+  owed retry and jobs written by another PageLedger build are refused before
+  anything is recorded. Ranges use the job's page numbers in ASCII digits; for
+  a spread job these are cut-page numbers.
 - `processing.spread_split` maps wide PDF pages to left and right cut pages in
-  reading order, with optional `keep_whole` ranges for fold-out pages. Geometry,
-  crop images, child-run inputs and provenance retain the original PDF hash and
-  page locator. Rendering uses Poppler and temporary in-memory carriers; sources
-  above 2 GiB and incomplete reads fail closed.
+  reading order, with optional `keep_whole` pages or ranges for fold-out pages.
+  Geometry, crop images, child-run inputs and provenance retain the original
+  PDF hash and page locator. Each command reads the PDF once and feeds those
+  verified bytes to Poppler on standard input, one call at a time; no later
+  step opens the file by path. Rendering uses temporary in-memory carriers;
+  sources above 2 GiB and incomplete reads fail closed.
+- A spread stage that Poppler could not cut (a render timeout, another Poppler
+  build) stops before any engine is called, says why in `next_action`, and is
+  continued by `pageledger resume` once the cause is put right.
+- Rerun manifests have a fifth `rerun_status`, `spread_stage`, for a stage run
+  of a spread job. `pageledger rerun` and `pageledger bundle` refuse such a
+  run: only the job can make its cuts again.
 
 ### Limits
 
 - Spread verification checks the retained source, map, child bindings and
-  evidence without re-rendering each crop. The review view renders the recorded
-  box from the archival PDF for a person to compare.
+  evidence without re-rendering each crop. The recorded cut-image hashes,
+  carrier hash and renderer name are the run's own record;
+  [spread inputs](docs/run-manifest-spec.md#spread-inputs) lists what `verify`
+  derives again. The review view renders the recorded box from the archival PDF
+  for a person to compare.
 - `pdf_text` does not divide a PDF text layer between halves; it returns a blank
-  reading. The feature does not detect gutters, and cuts at the media-box
-  midline. Use `keep_whole` for pages that must remain intact.
+  reading, and a cut page's reading is not compared with the PDF's text layer.
+  The feature does not detect gutters, and cuts at the midline of the media box
+  after `/Rotate`; a crop box is not used. Use `keep_whole` for pages that must
+  remain intact.
 
 ## 0.9.2 - 2026-12-14
 

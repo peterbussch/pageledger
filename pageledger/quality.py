@@ -72,12 +72,14 @@ def _build_quality_entry(
     *,
     schema_version: str,
     page: dict[str, Any],
-    source: Path,
+    source: Path | None,
     result: Any,
     adapter: Any,
     parent_quality: dict[str, Any] | None = None,
     language: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Measure one page's reading. ``source`` is the PDF whose own text layer the reading
+    is compared with, or ``None`` when the page was read as an image and has none."""
     text = _quality_text(result.content)
     character_count = len(text)
     tokens = _alphabetic_tokens(text)
@@ -118,7 +120,9 @@ def _build_quality_entry(
     confidence_detail = getattr(result, "confidence_detail", None)
     if _has_low_confidence_tail(confidence_detail):
         warnings.append("low_confidence")
-    embedded = _embedded_text_quality(source, page["page_number"], adapter)
+    embedded = (
+        None if source is None else _embedded_text_quality(source, page["page_number"], adapter)
+    )
     delta: dict[str, Any] | None = None
     if embedded is not None:
         embedded_chars = len(embedded)

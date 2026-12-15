@@ -227,7 +227,7 @@ def _write_view(root: Path, out: Path, job: dict, source: Path, written: dict, i
                 from .spread_split import render_jpeg
 
                 row = spread["pages"][page["page_number"] - 1]
-                jpeg = render_jpeg(spread_data or b"", row, max_side=1600, quality=80)
+                jpeg = render_jpeg(spread_data or b"", row, max_side=1600)
                 atomic_bytes(out / name, jpeg)
                 drawn = True
             elif recorded is not None:

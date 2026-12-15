@@ -17,6 +17,7 @@ from .image_evidence import validate_input_evidence
 from .image_source import KIND, manifest_sha256, read_sha256
 from .layout import layout_sha256
 from .replay import _adapter_code_sha256, _package_code_sha256
+from .spread_split import valid_stage_input
 
 PAGE_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 STATES = {"pending", "started", "outcome_unknown", "response", "completed", "failed"}
@@ -97,65 +98,6 @@ def _valid_images(source: dict[str, Any]) -> bool:
         )
     except (TypeError, ValueError):
         return False
-
-
-def _valid_spread_split(source: dict[str, Any]) -> bool:
-    """A spread input carries only the map rows named by this stage."""
-    value, carrier = source.get("spread_split"), source.get("carrier")
-    if not isinstance(value, dict) or set(value) != {"sha256", "renderer", "pages"}:
-        return False
-    pages = value.get("pages")
-    if (
-        not isinstance(value.get("sha256"), str)
-        or re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is None
-        or not isinstance(value.get("renderer"), str)
-        or not value["renderer"]
-        or not isinstance(pages, list)
-    ):
-        return False
-    numbers = []
-    for row in pages:
-        if (
-            not isinstance(row, dict)
-            or set(row)
-            != {
-                "output_page",
-                "source_pdf_page",
-                "half",
-                "source_w_pt",
-                "source_h_pt",
-                "crop_box",
-            }
-            or type(row.get("output_page")) is not int
-            or type(row.get("source_pdf_page")) is not int
-            or row.get("half") not in {"single", "left", "right"}
-            or type(row.get("source_w_pt")) not in {int, float}
-            or type(row.get("source_h_pt")) not in {int, float}
-        ):
-            return False
-        box = row.get("crop_box")
-        if (
-            not isinstance(box, dict)
-            or set(box) != {"units", "x", "y", "width", "height"}
-            or box.get("units") != "pdf_points"
-            or any(type(box.get(key)) not in {int, float} for key in ("x", "y", "width", "height"))
-        ):
-            return False
-        numbers.append(row["output_page"])
-    if not numbers or numbers != sorted(set(numbers)) or numbers[-1] > source["page_count"]:
-        return False
-    if carrier is not None:
-        if (
-            not isinstance(carrier, dict)
-            or set(carrier) != {"sha256", "derived", "pages"}
-            or not isinstance(carrier.get("sha256"), str)
-            or re.fullmatch(r"[0-9a-f]{64}", carrier["sha256"]) is None
-            or carrier.get("derived") is not True
-            or not isinstance(carrier.get("pages"), list)
-            or any(type(number) is not int or number not in numbers for number in carrier["pages"])
-        ):
-            return False
-    return True
 
 
 def _sync_directory(path: Path) -> None:
@@ -404,7 +346,7 @@ class Checkpoint:
                 raise ValueError("Invalid recovery source inventory")
             if "kind" in source and not _valid_images(source):
                 raise ValueError("Invalid recovery page image inventory")
-            if "spread_split" in source and not _valid_spread_split(source):
+            if "spread_split" in source and not valid_stage_input(source):
                 raise ValueError("Invalid recovery spread inventory")
             if source["path"] in source_paths:
                 raise ValueError("Duplicate recovery source identity")

@@ -40,6 +40,11 @@ place of the parent chain likewise warns and overrides the recorded plan.
     terminal human state.
   - `"no_further_generations"`: the depth cap forbids another generation;
     `items` is empty regardless of the review queue.
+  - `"spread_stage"`: review candidates remain, but the run is a stage of a
+    document job that reads [PDF spreads as cut pages](processing-spec.md#read-two-page-spreads-as-pages).
+    A rerun has the archival PDF and cannot make the cuts, so `items` is empty
+    and `pageledger rerun` refuses the run. The job reads such pages again
+    (`pageledger resume`). The depth cap and an empty queue take precedence.
 
 ## Minimal shape
 
@@ -88,7 +93,7 @@ items:
 | `created_at` | ISO timestamp | ✅ | Queue creation time in UTC. |
 | `reason` | string | ✅ | `dry_run` or `audit_policy`. |
 | `rerun_executable` | boolean | ✅ | `true` iff `rerun_status` is `"executable"`. |
-| `rerun_status` | string | ✅ | `"executable"`, `"empty_queue"`, `"chain_exhausted"`, or `"no_further_generations"`. |
+| `rerun_status` | string | ✅ | `"executable"`, `"empty_queue"`, `"chain_exhausted"`, `"no_further_generations"`, or `"spread_stage"`. |
 | `escalation` | object | ❌ | Adapter-chain evidence for this generation: `adapter_order`, `step`, and `next_adapter`. Present only when `run.adapter_order` produced the run. |
 | `items` | array | ✅ | Pages or records to review or extract again. |
 
@@ -197,7 +202,8 @@ manifest and rerun plan together cannot substitute an unconfigured adapter.
   before and after states.
 - The optional `escalation` block and `chain_exhausted` status shipped in
   PageLedger 0.2.0 as additive 0.1 contract extensions; `schema_version`
-  remains `"0.1"`.
+  remains `"0.1"`. The `spread_stage` status shipped in 0.10.0 in the same way,
+  with `processing.spread_split`; no run written before 0.10.0 can have it.
 - Since `rerun-manifest.yml` is YAML, its field contract is documented here
   rather than a JSON Schema file.
 - Schema validation tests are in `tests/pageledger/test_schemas.py` and

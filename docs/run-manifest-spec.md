@@ -176,7 +176,8 @@ per inch when none is declared or the declared density is below 20 or above
 4,800) and EXIF rotation as the page's rotation. Pages the run does not read
 are empty pages of the same size, and so is every page for the built-in
 `pdf_text`, which reads text layers and renders nothing. The same images and pages always give the
-same bytes, so `verify` can rebuild the carrier and compare its hash. The
+same bytes, so `verify` can rebuild a page-image carrier and compare its hash.
+A [spread carrier](#spread-inputs) is not rebuilt. The
 carrier is never the record of custody: the images are.
 
 ## Spread inputs
@@ -191,9 +192,25 @@ crop images rendered in memory from the verified archival bytes. It is not
 stored in the run directory. The provenance line records the carrier hash the
 adapter read plus the crop locator; the job and report retain the archival hash.
 
-`verify` checks the stage rows against the route and provenance, and verifies
-the carrier hash as the engine input. It does not rebuild a spread carrier,
-because that would require rendering with the original Poppler build.
+`verify` does not run Poppler, so it separates what it derives again from what
+it can only hold to its own record:
+
+| Field | What `verify` establishes |
+|---|---|
+| `spread_split.pages` | The rows are the pages this run routed, in order. Each provenance line's `source.spread` (`source_pdf_page`, `half`, `crop_box`) equals its row. For a job, `verify` also derives the whole map again from the recorded page sizes and settings and compares every stage's rows and map `sha256` with it. |
+| `carrier.pages` | Empty for a text reader that renders nothing; otherwise exactly the pages the run sent to its engine. |
+| `source.spread.image` in provenance | Present exactly for the pages in `carrier.pages`, and well formed. Its `sha256`, byte count, pixel size and DPI are the run's record of the cut it rendered; they are not derived again. |
+| `carrier.sha256` | Equal to the `source.sha256` of every provenance line of the run. It is the run's record of the file the engine read; the carrier is not rebuilt. |
+| `spread_split.renderer` | A non-empty string, equal in the manifest and the job's record of the stage. It is the run's record of the Poppler build. |
+
+Deriving the recorded cuts again needs the archival PDF and the Poppler build
+named in `renderer`. `resume` makes that comparison for an interrupted stage,
+and refuses to continue it with cuts that differ. `pageledger review` renders
+each recorded box from the archival PDF for a person to compare.
+
+A stage run with `spread_split` is not an input for `pageledger rerun` or
+`pageledger bundle`: both refuse it, because neither can make the cuts. Its
+[rerun manifest](rerun-manifest-spec.md#executability) says so.
 
 ## Adapter escalation
 

@@ -19,7 +19,13 @@ from typing import Any, cast
 import yaml
 
 from .aligner import ALIGNABLE_FORMATS, align_page, load_schema_spec
-from .artifacts import ARTIFACT_PATHS, _safe_resolve, build_rerun_manifest, render_audit_markdown
+from .artifacts import (
+    ARTIFACT_PATHS,
+    _safe_resolve,
+    build_rerun_manifest,
+    reads_spread_cuts,
+    render_audit_markdown,
+)
 from .config import PageLedgerConfig
 from .grading import grade_page
 from .image_evidence import jpeg_dimensions, read_image_artifact
@@ -35,6 +41,7 @@ from .image_source import (
 from .policy import generative_page_ids, rebuild_policy_queues
 from .replay import ReplayError, _validate_reproducibility_profile
 from .source_index import find_indexed
+from .spread_split import valid_stage_input
 
 REQUIRED_ARTIFACTS = set(ARTIFACT_PATHS)
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -566,6 +573,7 @@ def verify_run(
                         "action": page.get("action"),
                         "confidence": page.get("confidence"),
                     }
+                _check_spread_route(manifest_input, document["pages"], errors)
             if len(documents) != len(manifest_inputs):
                 _add(
                     errors,
@@ -1448,6 +1456,7 @@ def _check_rerun_plan(
                 if isinstance(entry.get("grade"), str)
             },
             escalation=rerun_escalation,
+            spread_stage=reads_spread_cuts(manifest.get("inputs")),
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         # Malformed audit/route evidence is already reported by the structural
@@ -2504,57 +2513,46 @@ def _check_page_image(
 
 
 def _check_spread_input(entry: dict[str, Any], errors: list[dict[str, Any]]) -> None:
-    """Check the stage's cut rows and carrier refer only to its routed pages."""
-    split = entry.get("spread_split")
-    if split is None:
-        return
-    pages = split.get("pages") if isinstance(split, dict) else None
-    numbers: list[int] = []
-    all_numbers_are_ints = isinstance(pages, list)
-    if isinstance(pages, list):
-        for row in pages:
-            number = row.get("output_page") if isinstance(row, dict) else None
-            if type(number) is not int:
-                all_numbers_are_ints = False
-            else:
-                numbers.append(number)
-    valid = (
-        isinstance(split, dict)
-        and set(split) == {"sha256", "renderer", "pages"}
-        and _is_sha256(split.get("sha256"))
-        and isinstance(split.get("renderer"), str)
-        and bool(split["renderer"])
-        and isinstance(pages, list)
-        and all_numbers_are_ints
-        and len(numbers) == len(pages)
-        and numbers == sorted(set(numbers))
-        and all(
-            isinstance(row, dict)
-            and type(row.get("output_page")) is int
-            and type(entry.get("page_count")) is int
-            and 1 <= row["output_page"] <= entry["page_count"]
-            and type(row.get("source_pdf_page")) is int
-            and row["source_pdf_page"] >= 1
-            and row.get("half") in {"single", "left", "right"}
-            and isinstance(row.get("crop_box"), dict)
-            for row in pages
-        )
-    )
-    carrier = entry.get("carrier")
-    if valid and carrier is not None:
-        valid = (
-            isinstance(carrier, dict)
-            and _is_sha256(carrier.get("sha256"))
-            and carrier.get("derived") is True
-            and isinstance(carrier.get("pages"), list)
-            and all(type(number) is int and number in numbers for number in carrier["pages"])
-        )
-    if not valid:
+    """A spread input holds a well-formed record of this run's cuts, and its carrier
+    names only pages among them."""
+    if "spread_split" in entry and not valid_stage_input(entry):
         _add(
             errors,
             "source_identity_mismatch",
             f"Manifest spread map does not match its input identity: {entry.get('path')}",
             source=entry.get("path"),
+        )
+
+
+def _check_spread_route(
+    manifest_input: Any, pages: list[Any], errors: list[dict[str, Any]]
+) -> None:
+    """A spread run's rows are the pages it routed, and its carrier holds every page it
+    routed to an engine, or none of them when the engine was a text reader."""
+    if not isinstance(manifest_input, dict) or not isinstance(
+        manifest_input.get("spread_split"), dict
+    ):
+        return
+    routed = [page for page in pages if isinstance(page, dict)]
+    numbers = [page.get("page_number") for page in routed]
+    read = sorted(
+        page["page_number"]
+        for page in routed
+        if type(page.get("page_number")) is int and page.get("action") not in {"review", "skip"}
+    )
+    rows = manifest_input["spread_split"].get("pages")
+    carrier = manifest_input.get("carrier")
+    if (
+        not isinstance(rows, list)
+        or [row.get("output_page") if isinstance(row, dict) else None for row in rows] != numbers
+        or (isinstance(carrier, dict) and carrier.get("pages") not in ([], read))
+    ):
+        _add(
+            errors,
+            "source_identity_mismatch",
+            "Manifest spread rows or carrier pages are not the pages this run routed: "
+            f"{manifest_input.get('path')}",
+            source=manifest_input.get("path"),
         )
 
 
@@ -2593,6 +2591,10 @@ def _check_page_spread(
         and all(actual.get(key) == value for key, value in expected.items())
     )
     image = actual.get("image") if isinstance(actual, dict) else None
+    carrier = manifest_input.get("carrier")
+    carried = isinstance(carrier, dict) and number in (carrier.get("pages") or [])
+    # The run records a cut's image exactly when it rendered that cut into its carrier.
+    valid = valid and (image is not None) == carried
     if image is not None:
         valid = valid and (
             isinstance(image, dict)

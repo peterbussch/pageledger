@@ -95,6 +95,7 @@ class SessionCache:
         self._source_bytes: dict[tuple[str, _FileSig], tuple[bytes, str]] = {}
         self._source_lock = threading.Lock()
         self._spread_sizes: dict[tuple[str, int], list[tuple[float, float]]] = {}
+        self._spread_sizes_lock = threading.Lock()
         self._image_sources: dict[tuple[str, Any], Any] = {}
         self._page_counts: dict[tuple[str, _FileSig, str | None], int] = {}
         self._package_sha256: tuple[_DirSig, str] | None = None
@@ -164,7 +165,7 @@ class SessionCache:
         with self._source_lock:
             signature = _file_sig(path)
             if signature is None:
-                raise OSError(f"Source is missing: {path}")
+                raise FileNotFoundError(f"Source is missing: {path}")
             key = (resolved, signature)
             with self._lock:
                 cached = self._source_bytes.get(key)
@@ -185,16 +186,21 @@ class SessionCache:
     def spread_page_sizes(
         self, sha256: str, page_count: int, compute: Callable[[], list[tuple[float, float]]]
     ) -> list[tuple[float, float]]:
-        """Cache Poppler's page geometry for one verified source during this session."""
+        """Poppler's page geometry for one verified source, asked for once in this session.
+
+        Stages that run at the same time wait for the first to ask, so pdfinfo is fed
+        the source once however many of them start together.
+        """
         key = (sha256, page_count)
-        with self._lock:
-            cached = self._spread_sizes.get(key)
-        if cached is not None:
-            return cached
-        value = compute()
-        with self._lock:
-            self._spread_sizes[key] = value
-        return value
+        with self._spread_sizes_lock:
+            with self._lock:
+                cached = self._spread_sizes.get(key)
+            if cached is not None:
+                return cached
+            value = compute()
+            with self._lock:
+                self._spread_sizes[key] = value
+            return value
 
     def image_source(self, path: Path, reader: Callable[[Path], T]) -> T:
         resolved = str(path.resolve())

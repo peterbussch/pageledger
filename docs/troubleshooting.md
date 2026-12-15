@@ -29,16 +29,33 @@ If a selected page is past the end, PageLedger names that page and the source's
 page count. Correct the `--pages` range; for example, a 124-page source cannot
 include page 125.
 
-`resume --add-pages` accepts source-page ranges only on completed or
-budget-paused document jobs. Resume a job still marked `processing` first. A
-halted or failed job, an owed `--retry-failed` request, or a source changed
-since processing began prevents expansion. A bad range starts with
-`--add-pages:`; check the original source's page count.
+`resume --add-pages` accepts page ranges only on completed or budget-paused
+document jobs. Resume a job still marked `processing` first. A halted or failed
+job, an owed `--retry-failed` request, or a source changed since processing
+began prevents expansion. A bad range starts with `--add-pages:`. A page past
+the end is named with the job's page count. For a spread job that is the count
+of cut pages, and ranges name cut pages, not PDF pages; `report.md` lists the
+PDF page and half of each.
+
+"This job was written by another PageLedger build" means the installed
+PageLedger is not the one that wrote the job. Nothing was added. Install the
+build that wrote the job, or start a new job for the pages.
 
 For a `processing.spread_split` job, Poppler must report the recorded source
 page boxes. A PDF over 2 GiB, a short read, changed source bytes, or missing
 page geometry is refused before any crop reaches an adapter. Keep the archival
 PDF with the job so `verify` and the review view can check it.
+
+"The ... stage could not start" or "could not go on" on a spread job means
+Poppler could not measure or cut a page, or the PDF could not be read; the
+sentence gives the reason. No engine was called. Put the cause right and run
+`pageledger resume JOB_DIR`. When the reason is "This stage was cut with ...;
+this machine has ...", finish the job on the machine or with the Poppler build
+named first. "Document job source could not be read" gives the system's reason
+(a drive that dropped out, for example); the source is not reported as changed.
+
+"is a stage run of a spread job" from `pageledger rerun` means the run's pages
+are cuts that only the job can make again. Run `pageledger resume` on the job.
 
 ## "is not a PDF, a page image or UTF-8 text"
 

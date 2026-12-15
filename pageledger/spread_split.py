@@ -16,7 +16,19 @@ DEFAULTS = {"aspect_threshold": 1.15, "order": "ltr", "dpi": 300, "max_side": 20
 MAX_SOURCE_BYTES = 2 * 1024**3
 _BOX = re.compile(r"Page\s+(\d+)\s+MediaBox:\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)")
 _ROT = re.compile(r"Page\s+(\d+)\s+rot:\s+(-?\d+)")
+# Poppler copies the PDF it reads from stdin into memory, so one lock keeps a single
+# source-fed pdfinfo or pdftoppm alive at a time, whatever processing.batch.concurrent is.
 _RENDER_LOCK = threading.Lock()
+
+
+class CutError(ValueError):
+    """A spread stage's cuts could not be made, so no engine was given one.
+
+    Poppler could not measure or cut a page, an interrupted stage's source could not
+    be read again, or its cuts came out different from the recorded ones. It is raised
+    before a stage calls its adapter: a stage that stops on it has read and sent
+    nothing new, and `pageledger resume` continues it.
+    """
 
 
 def _digest(value: Any) -> str:
@@ -49,8 +61,14 @@ def settings(value: Any) -> dict[str, Any]:
     if type(result["max_side"]) is not int or not 256 <= result["max_side"] <= 4096:
         raise ValueError("processing.spread_split.max_side must be an integer from 256 to 4096")
     if "keep_whole" in result:
+        # YAML reads a single page, `keep_whole: 12`, as an integer.
+        if type(result["keep_whole"]) is int:
+            result["keep_whole"] = str(result["keep_whole"])
         if not isinstance(result["keep_whole"], str) or not result["keep_whole"].strip():
-            raise ValueError("processing.spread_split.keep_whole must be a page-range string")
+            raise ValueError(
+                "processing.spread_split.keep_whole must be a page number or a page-range "
+                "string such as '12,40-41'"
+            )
         _page_ranges(result["keep_whole"])
     result["aspect_threshold"] = float(result["aspect_threshold"])
     return result
@@ -66,13 +84,20 @@ def _page_ranges(expression: str, page_count: int | None = None) -> list[tuple[i
     """Validate ranges without expanding them before the PDF inventory is known."""
     ranges: list[tuple[int, int]] = []
     for part in expression.split(","):
-        match = re.fullmatch(r"\s*(\d+)(?:-(\d+))?\s*", part)
+        # ASCII digits only: the list is recorded in the job's map and never rewritten.
+        match = re.fullmatch(r"\s*([0-9]+)(?:-([0-9]+))?\s*", part)
         if match is None:
-            raise ValueError("processing.spread_split.keep_whole must be a page-range string")
+            raise ValueError(
+                "processing.spread_split.keep_whole must be a page number or a page-range "
+                "string such as '12,40-41'"
+            )
         start = int(match.group(1))
         end = int(match.group(2) or start)
         if start < 1 or end < start:
-            raise ValueError("processing.spread_split.keep_whole must be a page-range string")
+            raise ValueError(
+                "processing.spread_split.keep_whole must be a page number or a page-range "
+                "string such as '12,40-41'"
+            )
         if page_count is not None and end > page_count:
             raise ValueError(f"keep_whole page {max(start, page_count + 1)} is past the PDF end")
         ranges.append((start, end))
@@ -201,14 +226,81 @@ def check_record(record: Any, settings_value: dict[str, Any]) -> bool:
         return False
 
 
+_ROW_KEYS = {"output_page", "source_pdf_page", "half", "source_w_pt", "source_h_pt", "crop_box"}
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_number(value: Any) -> bool:
+    return type(value) in {int, float}
+
+
+def valid_stage_input(entry: dict[str, Any]) -> bool:
+    """Whether a stage run's input entry holds a well-formed record of its cuts.
+
+    The record names the job's map by hash, the Poppler that cut, and the map rows of
+    this run's pages, in page order. A carrier, when there is one, holds only pages
+    among those rows. Recovery and verification both ask this of the same entry.
+    """
+    split, count = entry.get("spread_split"), entry.get("page_count")
+    if (
+        not isinstance(split, dict)
+        or set(split) != {"sha256", "renderer", "pages"}
+        or not isinstance(split["sha256"], str)
+        or _SHA256.fullmatch(split["sha256"]) is None
+        or not isinstance(split["renderer"], str)
+        or not split["renderer"]
+        or not isinstance(split["pages"], list)
+        or type(count) is not int
+    ):
+        return False
+    numbers = []
+    for row in split["pages"]:
+        if (
+            not isinstance(row, dict)
+            or set(row) != _ROW_KEYS
+            or type(row["output_page"]) is not int
+            or type(row["source_pdf_page"]) is not int
+            or row["source_pdf_page"] < 1
+            or row["half"] not in {"single", "left", "right"}
+            or not _is_number(row["source_w_pt"])
+            or not _is_number(row["source_h_pt"])
+        ):
+            return False
+        box = row["crop_box"]
+        if (
+            not isinstance(box, dict)
+            or set(box) != {"units", "x", "y", "width", "height"}
+            or box["units"] != "pdf_points"
+            or not all(_is_number(box[key]) for key in ("x", "y", "width", "height"))
+        ):
+            return False
+        numbers.append(row["output_page"])
+    if not numbers or numbers != sorted(set(numbers)) or numbers[0] < 1 or numbers[-1] > count:
+        return False
+    carrier = entry.get("carrier")
+    if carrier is None:
+        return True
+    return (
+        isinstance(carrier, dict)
+        and set(carrier) == {"sha256", "derived", "pages"}
+        and isinstance(carrier["sha256"], str)
+        and _SHA256.fullmatch(carrier["sha256"]) is not None
+        and carrier["derived"] is True
+        and isinstance(carrier["pages"], list)
+        and all(type(number) is int and number in numbers for number in carrier["pages"])
+        and carrier["pages"] == sorted(set(carrier["pages"]))
+    )
+
+
 def read_verified(
     path: Path, sha256: str | None, limit: int = MAX_SOURCE_BYTES
 ) -> tuple[bytes, str]:
     """Read one source in order and refuse size, short-read or hash mismatches."""
     source = Path(path)
     size = source.stat().st_size
+    over_limit = f"{source} exceeds the {byte_size(limit)} spread source limit"
     if size > limit:
-        raise ValueError(f"{source} exceeds the 2 GiB spread source limit")
+        raise ValueError(over_limit)
     hasher = hashlib.sha256()
     chunks: list[bytes] = []
     total = 0
@@ -216,7 +308,7 @@ def read_verified(
         while chunk := handle.read(1024 * 1024):
             total += len(chunk)
             if total > limit:
-                raise ValueError(f"{source} exceeds the 2 GiB spread source limit")
+                raise ValueError(over_limit)
             chunks.append(chunk)
             hasher.update(chunk)
     if total != size:
@@ -227,6 +319,16 @@ def read_verified(
     return b"".join(chunks), actual
 
 
+def byte_size(byte_count: int) -> str:
+    """A byte count in words, such as `2 GiB`, in the largest unit that keeps it above one."""
+    value, unit = float(byte_count), "bytes"
+    for larger in ("KiB", "MiB", "GiB"):
+        if value < 1024:
+            break
+        value, unit = value / 1024, larger
+    return f"{f'{value:.2f}'.rstrip('0').rstrip('.')} {unit}"
+
+
 def page_sizes(
     data: bytes, page_count: int, *, require_total: bool = True
 ) -> list[tuple[float, float]]:
@@ -234,20 +336,19 @@ def page_sizes(
     from .adapters import _require_binary
 
     pdfinfo = _require_binary("pdfinfo")
-    try:
-        result = subprocess.run(
-            [pdfinfo, "-f", "1", "-l", str(page_count), "-box", "-"],
-            input=data,
-            capture_output=True,
-            timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"pdfinfo could not read the spread source: {exc}") from exc
+    with _RENDER_LOCK:
+        try:
+            result = subprocess.run(
+                [pdfinfo, "-f", "1", "-l", str(page_count), "-box", "-"],
+                input=data,
+                capture_output=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CutError(f"pdfinfo could not read the spread source: {exc}") from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(
-            f"pdfinfo could not read the spread source{': ' + detail if detail else ''}"
-        )
+        raise CutError(f"pdfinfo could not read the spread source{': ' + detail if detail else ''}")
     text = result.stdout.decode("utf-8", errors="replace")
     boxes = {int(m.group(1)): m for m in _BOX.finditer(text)}
     rotations = {int(m.group(1)): int(m.group(2)) for m in _ROT.finditer(text)}
@@ -261,19 +362,19 @@ def page_sizes(
         )
         or set(boxes) != set(range(1, page_count + 1))
     ):
-        raise ValueError("pdfinfo did not report a size for every spread source page")
+        raise CutError("pdfinfo did not report a size for every spread source page")
     sizes = []
     for page_number in range(1, page_count + 1):
         box = boxes[page_number]
         try:
             x0, y0, x1, y1 = (float(box.group(index)) for index in range(2, 6))
         except ValueError as exc:
-            raise ValueError(f"pdfinfo reported an invalid size for page {page_number}") from exc
+            raise CutError(f"pdfinfo reported an invalid size for page {page_number}") from exc
         width, height = abs(x1 - x0), abs(y1 - y0)
         if rotations.get(page_number, 0) % 180 == 90:
             width, height = height, width
         if width <= 0 or height <= 0:
-            raise ValueError(f"pdfinfo reported an invalid size for page {page_number}")
+            raise CutError(f"pdfinfo reported an invalid size for page {page_number}")
         sizes.append((round(width, 4), round(height, 4)))
     return sizes
 
@@ -285,7 +386,12 @@ def verify_page_sizes(
     source_sha256: str,
     cache: Any | None = None,
 ) -> None:
-    """Refuse a resume when this Poppler reports different rotated page sizes."""
+    """Refuse a resume when this Poppler reports different rotated page sizes.
+
+    A record that states `source_page_count` is checked against the whole PDF, under the
+    session key every stage of a job shares, so one job session asks pdfinfo once. A run
+    resumed on its own holds only its own rows and checks the pages up to its last one.
+    """
     page_count = record.get("source_page_count") or max(
         row["source_pdf_page"] for row in record["pages"]
     )
@@ -308,7 +414,7 @@ def verify_page_sizes(
         actual = sizes[source_page - 1]
         expected = (row["source_w_pt"], row["source_h_pt"])
         if actual != expected:
-            raise ValueError(
+            raise CutError(
                 f"This job's pages were cut with page sizes this Poppler does not report "
                 f"(page {source_page}: {actual[0]} x {actual[1]}, recorded "
                 f"{expected[0]} x {expected[1]}). Resume it with the Poppler that started it."
@@ -356,7 +462,7 @@ def render_arguments(
 
 def _png_size(data: bytes) -> tuple[int, int]:
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
-        raise ValueError("pdftoppm returned no valid PNG image")
+        raise CutError("pdftoppm returned no valid PNG image")
     import struct
 
     return struct.unpack(">II", data[16:24])
@@ -382,7 +488,7 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
                 data[index + 3 : index + 5], "big"
             )
         index += length
-    raise ValueError("pdftoppm returned no valid JPEG image")
+    raise CutError("pdftoppm returned no valid JPEG image")
 
 
 def _render(
@@ -396,19 +502,19 @@ def _render(
         try:
             result = subprocess.run(argv, input=data, capture_output=True, timeout=180)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValueError(
+            raise CutError(
                 f"pdftoppm failed cutting PDF page {row['source_pdf_page']}: {exc}"
             ) from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(
+        raise CutError(
             f"pdftoppm failed cutting PDF page {row['source_pdf_page']}"
             f"{': ' + detail if detail else ''}"
         )
     output = result.stdout
     width, height = _jpeg_size(output) if jpeg else _png_size(output)
     if not expected[0] - 1 <= width <= expected[0] or not expected[1] - 1 <= height <= expected[1]:
-        raise ValueError(
+        raise CutError(
             f"pdftoppm returned the wrong cut size for PDF page {row['source_pdf_page']}"
         )
     return output
@@ -419,18 +525,14 @@ def render_png(data: bytes, row: dict[str, Any], settings_value: dict[str, Any])
     return _render(data, row, settings_value)
 
 
-def render_jpeg(
-    data: bytes, row: dict[str, Any], *, max_side: int = 1600, quality: int = 80
-) -> bytes:
-    """Render one crop for the offline review view."""
+def render_jpeg(data: bytes, row: dict[str, Any], *, max_side: int = 1600) -> bytes:
+    """Render one crop for the offline review view, as a JPEG at quality 80."""
     config = {
         "aspect_threshold": 1.0,
         "order": "ltr",
         "dpi": 1200,
         "max_side": max_side,
     }
-    if quality != 80:
-        raise ValueError("spread review JPEG quality is fixed at 80")
     return _render(data, row, config, jpeg=True)
 
 
@@ -454,9 +556,8 @@ def image_source(
     wanted = set(carried)
     pages = []
     row_by_output = {row["output_page"]: row for row in record["pages"]}
-    page_count = record.get(
-        "output_page_count", record.get("source_page_count", len(row_by_output))
-    )
+    # The carrier has one page per cut page, so an engine asks for a cut by its number.
+    page_count = record.get("output_page_count", max(row_by_output, default=0))
     for output_page in range(1, page_count + 1):
         row = row_by_output.get(output_page)
         if row is None:

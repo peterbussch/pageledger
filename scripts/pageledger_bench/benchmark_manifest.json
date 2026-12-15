@@ -44,9 +44,9 @@
   "schema_sha256": {
     "audit.schema.json": "4f18182140c5aee9eb4d40e0fd7d49df25e5dfdd5c3c426041c1fed520521848",
     "cost.schema.json": "cd3a1a9d4c468fc397b8ae494c8497ba966df34d05f2a32e7153d4494f55d69e",
-    "manifest.schema.json": "0387061eaacc9a29087390e36918ebc57d03773326a0674f1cb02438b8cca8c3",
+    "manifest.schema.json": "c9a071aeebffa86e7244f75b1ad875588b9594a82da80e1a5f5ac14042cbe620",
     "normalized-page.schema.json": "7d0a89882a2347c86e1c03b1a7d4a27015bcf5aac91db408f0d75c7d9c6d9483",
-    "provenance-line.schema.json": "6a63e8c17337a827c894a7ec296381e2ad5ff0bcbb289751f7e9e00778454d8f",
+    "provenance-line.schema.json": "2b30b7431314de2b697861aade657b47f95353b86d4e8f775980a579c8c019e9",
     "quality-line.schema.json": "10e00f5f595a0d5ea0d2458e942bbeb143f0719bd6092c36decbcc8b67412dfd",
     "run-log-line.schema.json": "8eb64137d57f4736ad54ad898103d3c6abbaa951d2c2f2bc22028d864bc56113"
   },

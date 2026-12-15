@@ -341,8 +341,10 @@ runs only if its module is in a folder given with `--adapter-path`, outside the
 job or run, and the object is defined there. From these records only an adapter
 class or object (with `supports` and `extract`) is built, never a plain function.
 `--retry-failed` and `--raise-limit` apply only to document jobs.
-`--add-pages RANGE` adds source pages to a completed or budget-paused document
-job; it cannot be combined with `--retry-failed`. The job keeps its source and
+`--add-pages RANGE` adds pages to a completed or budget-paused document
+job; it cannot be combined with `--retry-failed`. `RANGE` uses the job's page
+numbers, as `--pages` does: for a job that reads PDF spreads as cut pages, the
+cut-page numbers. The job keeps its source and
 processing policy, and already selected pages stay as they are. A halted job
 must first be settled with ordinary resume or `--retry-failed`. See
 [add pages to a job](processing-spec.md#add-pages-to-a-job).
@@ -453,6 +455,10 @@ their page ids and recording parent lineage. A plain `run.adapter` config can
 select a stronger engine, or one `run.adapter_order` can define the whole
 generation-indexed chain: entry 0 is the original run, entry 1 the first
 rerun, and so on. Each entry can carry its own options.
+
+A stage run of a document job that reads PDF spreads as cut pages is refused:
+only the job can make those cuts again, so read its pages again with
+`pageledger resume JOB_DIR`. Such a run's plan has `rerun_status: spread_stage`.
 
 Chain exhaustion with pending pages produces `rerun_status:
 chain_exhausted`; those pages stay in human review and no items are marked
@@ -902,7 +908,7 @@ Configuration sections and defaults:
 | `processing.lexicon` | mapping | Optional; `provider: pymorphy3` with `language: ru`, or `provider: wordlist` with `path`; `rough_below` (a share above 0, at most 1, default 1) only with the `rough` trigger. Needs the `rough` trigger or `contest`. |
 | `processing.contest` | mapping | Optional; `{rules}`, one of `ru-print-0.1`, `ru-print-0.2`, `ru-print-0.3`, `latin-print-0.1`. Needs an `image` or `local_image` stage. See [contest a model's reading](processing-spec.md#contest-a-models-reading). |
 | `processing.tiling` | mapping | Optional; `stages` (the stages read in tiles: `[image]`, the only one supported so far), `layout` (`local_text`, `local_ocr` or `second_ocr`, a stage whose adapter reports a layout), `min_line_pixels` (positive integer, default `32`), `max_tiles` (1–99, default `24`). Requires `processing.limits.max_image_requests`. See [Read dense pages in tiles](processing-spec.md#read-dense-pages-in-tiles). |
-| `processing.spread_split` | mapping | Optional for PDF document jobs only: `aspect_threshold` (finite 1–4, default `1.15`), `order` (`ltr` or `rtl`, default `ltr`), `dpi` (72–1200, default `300`), `max_side` (256–4096, default `2048`), and optional `keep_whole` page-range string. Requires Poppler and the `pdf` extra; cannot be combined with `processing.tiling`. Source files are limited to 2 GiB. See [Read two-page spreads as pages](processing-spec.md#read-two-page-spreads-as-pages). |
+| `processing.spread_split` | mapping | Optional for PDF document jobs only: `aspect_threshold` (finite 1–4, default `1.15`), `order` (`ltr` or `rtl`, default `ltr`), `dpi` (72–1200, default `300`), `max_side` (256–4096, default `2048`), and optional `keep_whole`, a PDF page number or a page-range string such as `"12,40-41"`. Requires Poppler and the `pdf` extra; cannot be combined with `processing.tiling`. Source files are limited to 2 GiB. See [Read two-page spreads as pages](processing-spec.md#read-two-page-spreads-as-pages). |
 | `processing.limits.max_image_requests` | positive integer | Required with `processing.tiling` and accepted only then: the image requests (one per tile) the paid stages may send. |
 | `processing.links.article`, `.custody` | non-empty strings | Optional caller-supplied links; PageLedger does not verify them. |
 | `processing.benchmark` | mapping | Optional; `{stage, every_nth_page}` requires an enabled stage and positive integer interval. |

@@ -468,7 +468,8 @@
                         "minimum": 0
                       },
                       "y": {
-                        "type": "number"
+                        "type": "number",
+                        "minimum": 0
                       },
                       "width": {
                         "type": "number",

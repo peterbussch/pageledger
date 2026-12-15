@@ -252,10 +252,12 @@ accept caller-supplied article and custody links, but those links do not verify
 preservation or authorize source removal. PageLedger never retires source files.
 
 `verify` for a spread job checks its recorded map, source bytes when present,
-child inputs and retained evidence. It does not re-render each cut image. A
-future verification mode could compare those crops again using the recorded
-Poppler build; the 0.10 review view already renders the recorded boxes from the
-archival PDF for a person to inspect.
+child inputs and retained evidence. It does not re-render each cut image, so
+the recorded cut-image hashes, carrier hash and renderer name are held to the
+run's own record and not derived again. A future verification mode could
+compare those crops again using the recorded Poppler build; in 0.10 `resume`
+makes that comparison for an interrupted stage, and the review view renders the
+recorded boxes from the archival PDF for a person to inspect.
 
 PDF inspection counts annotations without ingesting their content. Annotation
 extraction, article synthesis, and cross-document interpretation remain external

@@ -144,14 +144,28 @@ pageledger resume jobs/book --add-pages "21-40" --raise-limit max_attempt_pages=
 existing page records, and processes only pages that were not selected before.
 Already selected pages are reported as `already_selected`; repeating a range
 with no new pages behaves like ordinary `resume` and adds no history entry.
-Ranges use the source's original page numbers, including for a job that reads
-PDF spreads as cut pages.
+Ranges use the job's page numbers, as `--pages` does, written in ASCII digits.
+For a job that reads PDF spreads as cut pages these are the cut-page numbers,
+not the PDF's page numbers: when PDF page 2 is a spread cut into pages 2 and 3,
+`--add-pages 2` adds its left half only, and the last page that can be added is
+the last cut page. `report.md` and `document.json` give the PDF page and half
+of every cut page. An addition cannot be undone, so check the numbers there
+first.
 
 The job refuses expansion while `processing`, on `halted` or `failed` jobs, when
 the source inventory is invalid, after the source has changed, or when another
 PageLedger build wrote the job. Settle a halted job first. `--add-pages` cannot
 be combined with `--retry-failed`; an already owed failed-page retry must also
-be settled first. A paused job can add pages and raise limits in one command.
+be settled first. A completed or paused job can add pages and raise limits in
+one command. If that command is interrupted after it recorded the pages and
+before it read them, the same command again finishes the job; the raise it
+already recorded is not made twice.
+
+Decisions already recorded stay with their pages. A review sheet or decisions
+file written before an expansion is bound to the earlier set of pages and is
+refused afterwards ("written for a different set of pages"), and a review view
+made before it is stale. Apply a filled-in sheet before adding pages, or write
+a new sheet or view after.
 
 Each expansion appends `selection_history` to `job.json` and `document.json`.
 Its entry records the added page numbers, prior selected count, prior stage
@@ -1065,10 +1079,14 @@ compare the tiled reading with the literal one in each reading's own order: use
 
 A PDF can contain facing book pages scanned together on one wide sheet.
 `processing.spread_split` makes a cut-page inventory at process time. It uses a
-pure aspect-ratio rule and records every source page and crop box. The default
-threshold is `1.15`; `order: ltr` assigns the left half first, while `rtl` assigns
-the right half first. A range in `keep_whole` preserves fold-out maps or tables
-as one page, marked `half: single`.
+pure aspect-ratio rule and records every source page and crop box. A page is
+measured as Poppler renders it: its media box after `/Rotate`. A page wider
+than the threshold times its height is cut at the vertical middle of that box.
+A crop box that differs from the media box is not used, and no gutter is
+detected. The default threshold is `1.15`; `order: ltr` assigns the left half
+first, while `rtl` assigns the right half first. `keep_whole` takes PDF page
+numbers (one page, or ranges such as `"12,40-41"`) and preserves fold-out maps
+or tables as one page, marked `half: single`.
 
 ```yaml
 processing:
@@ -1080,20 +1098,43 @@ processing:
     keep_whole: "12,40-41"
 ```
 
-PageLedger reads the archival PDF once, checks its byte count and SHA-256, and
-uses those exact in-memory bytes for geometry and rendering. It refuses sources
-over 2 GiB, short reads, a changed source, or missing page geometry. Poppler
-(`pdfinfo` and `pdftoppm`) and the `pageledger[pdf]` extra are required. Crops
-are rendered to memory and placed in temporary stage carriers; no `split.pdf`
-or cut-image files are written. The job's source hash remains the original PDF
-hash, and every page keeps its cut-page number plus its PDF-page locator and
-half in the document report and exports.
+Each `process` or `resume` command reads the archival PDF once, checks its byte
+count and SHA-256, and uses those exact in-memory bytes for geometry and
+rendering. No later step of the command opens the file by its path, and no
+Poppler call is given the path: `pdfinfo` is asked for the page sizes once and
+`pdftoppm` cuts each page, both fed the bytes on standard input, one call at a
+time. PageLedger refuses sources over 2 GiB, short reads, a changed source, or
+missing page geometry. Poppler (`pdfinfo` and `pdftoppm`) and the
+`pageledger[pdf]` extra are required. Crops are rendered to memory and placed
+in temporary stage carriers; no `split.pdf` or cut-image files are written. The
+job's source hash remains the original PDF hash, and every page keeps its
+cut-page number plus its PDF-page locator and half in the document report and
+exports.
 
 `pdf_text` does not extract the PDF's text layer per half; it returns a blank
-reading, as it does for a page-image carrier. OCR and image-reading stages read
-the carrier. `review` renders the exact recorded box from the archival PDF
-beside its text. `verify` checks the source, map, child-run bindings and retained
-evidence, but does not re-render each crop. For configuration and limits, see
+reading, as it does for a page-image carrier. For the same reason a cut page's
+reading is not compared with the PDF's text layer: `embedded_text_comparison`
+is `null` in its quality line. OCR and image-reading stages read the carrier.
+`review` renders the exact recorded box from the archival PDF beside its text.
+
+If Poppler cannot measure or cut a page (a render that times out, for example),
+the stage stops before any engine is called and the job halts with the reason
+in `next_action`. `pageledger resume` continues it once the cause is put right,
+including a stage that was interrupted earlier. A stage that was interrupted is
+finished only with cuts equal to the ones it recorded: when another Poppler
+build cuts different bytes, the message names both builds, and the job stays
+resumable for the build that started the stage.
+
+A stage run of a spread job cannot be rerun or bundled on its own, because only
+the job can make its cuts again. `pageledger rerun` refuses it, and its
+`rerun-manifest.yml` has `rerun_status: spread_stage`. Read its pages again
+through the job with `pageledger resume`.
+
+`verify` needs neither Poppler nor the PDF. It derives the map again from the
+recorded page sizes and settings, and checks the source bytes when the file is
+present, the child-run bindings and the retained evidence. It does not render
+a crop again, so it cannot confirm the recorded cut images or carrier; see
+[spread inputs](run-manifest-spec.md#spread-inputs). For configuration and limits, see
 [the CLI configuration table](cli.md#configuration) and
 [capabilities and limits](capabilities-and-limits.md).
 

@@ -125,8 +125,10 @@ records `source_pdf_page`, `half` (`single`, `left` or `right`) and the exact
 `crop_box` in PDF points. When the stage rendered the cut, `spread.image` also
 records its PNG SHA-256, byte count, pixel dimensions and effective DPI. The
 job input binds that crop to the full map hash and archival PDF SHA-256. No
-cut-image file is retained; verification checks the recorded map and evidence
-without claiming to re-render the crop.
+cut-image file is retained. `verify` checks the locator against the recorded
+map, and that `spread.image` is present exactly when the stage rendered the
+cut; the image's hash and size are the run's record and are not derived again
+([spread inputs](run-manifest-spec.md#spread-inputs)).
 
 ## Design notes
 

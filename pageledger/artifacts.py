@@ -264,6 +264,13 @@ def build_audit(
     }
 
 
+def reads_spread_cuts(inputs: Any) -> bool:
+    """Whether a run's inputs include cut pages of a spread job (``inputs[].spread_split``)."""
+    return isinstance(inputs, list) and any(
+        isinstance(entry, dict) and "spread_split" in entry for entry in inputs
+    )
+
+
 def build_rerun_manifest(
     *,
     schema_version: str,
@@ -278,6 +285,7 @@ def build_rerun_manifest(
     run_depth: int = 0,
     grades: dict[str, str] | None = None,
     escalation: dict[str, Any] | None = None,
+    spread_stage: bool = False,
 ) -> dict[str, Any]:
     """Generate a rerun manifest consumable by ``pageledger rerun``.
 
@@ -296,6 +304,9 @@ def build_rerun_manifest(
       configured; the review queue remains the terminal human state.
     - ``no_further_generations`` — the configured depth cap forbids another
       generation.
+    - ``spread_stage`` — candidates remain, but the run read cut pages of a
+      spread job (``spread_stage`` is true). A rerun cannot make those cuts;
+      the job reads the pages again.
     """
     sources_by_page = {
         page["page_id"]: document["source"]
@@ -330,6 +341,8 @@ def build_rerun_manifest(
         rerun_status = "no_further_generations"
     elif not candidates:
         rerun_status = "empty_queue"
+    elif spread_stage:
+        rerun_status = "spread_stage"
     elif escalation is not None and escalation.get("next_adapter") is None:
         rerun_status = "chain_exhausted"
     else:
