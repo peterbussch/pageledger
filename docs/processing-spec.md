@@ -183,8 +183,10 @@ does the job go on to the pages that had not reached a stage.
 
 When a limit leaves no room for a retry, the job pauses with status
 `paused_budget` and the retry stays owed. `job.json` then holds `retry_failed`,
-the status, `halt_reason` and `next_action` the job had when the retry was asked
-for. `resume --raise-limit LIMIT=N` makes the owed requests before anything
+the `status`, `halt_reason`, `next_action` and eligible failed `attempts` the
+job had when the retry was asked for (recording exact attempt IDs so an
+interruption after a retry publishes can never trigger a second automatic retry
+on plain `resume`). `resume --raise-limit LIMIT=N` makes the owed requests before anything
 else, with or without `--retry-failed`, and then applies the rule above, so a
 raised limit never completes a job whose retry was not made. The record is
 written before the first retry request and removed when the requests have been
@@ -1050,9 +1052,11 @@ job pauses with `budget:max_tokens` or `budget:max_cost_usd` and
 `resume --raise-limit` continues it; if that response was for the last page, the
 job is `completed`.
 
-A job that reaches `max_attempt_pages`, `max_image_pages`, `max_local_image_pages`,
-`max_image_requests`, `max_tokens` or `max_cost_usd` ends with status `paused_budget`, keeping everything it has
-done. It continues only when resumed with a higher limit:
+When any selected page still needs a stage, a job that reaches
+`max_attempt_pages`, `max_image_pages`, `max_local_image_pages`,
+`max_image_requests`, `max_tokens` or `max_cost_usd` ends with status
+`paused_budget`, keeping everything it has done. It continues only when resumed
+with a higher limit:
 
 ```bash
 pageledger resume jobs/book --raise-limit max_attempt_pages=200
@@ -1184,8 +1188,8 @@ Its payload includes the absolute root, source SHA-256, full/selected page
 inventory, original configuration and hash, normalized policy, package hash,
 ordered child plans, attempt records, page selections/reviews, usage and status.
 While a retry asked for with `resume --retry-failed` is owed, it also holds
-`retry_failed`: the `status`, `halt_reason` and `next_action` the job had when
-the retry was asked for (see
+`retry_failed`: the `status`, `halt_reason`, `next_action` and eligible failed
+`attempts` the job had when the retry was asked for (see
 [ask again for failed pages](#ask-again-for-failed-pages)). The key is absent
 at any other time.
 The checksum detects inconsistent content. It does not establish authorship

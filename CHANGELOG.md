@@ -3,6 +3,56 @@
 Release changes follow the [artifact compatibility policy](docs/run-manifest-spec.md#compatibility-policy)
 and, from 1.0, [stability](docs/stability.md).
 
+## 0.9.2 - 2026-12-14
+
+Retry recovery, image-first jobs, resumable budget boundaries, parallel
+disk-grounded verification, and per-page coverage reporting. Artifacts keep
+`schema_version: "0.1"`; every change to them is additive, and jobs and runs
+written by 0.9.0 and 0.9.1 verify as before.
+
+### Added
+
+- `resume --retry-failed`: requests eligible failed pages again in new stages
+  (`-retry-1`, `-retry-2`) while preserving every prior failed attempt and its
+  evidence immutably on disk. Retries transient provider failures, exhausted
+  quotas (`MODEL_QUOTA`), repaired credentials (`MODEL_AUTH`), and adapter
+  subprocess timeouts across `completed`, `paused_budget`, and attempt-stopped
+  `halted` jobs; strictly skips `NOT_ASKED_AGAIN` codes, human-reviewed pages,
+  partially paid tiled pages, and `outcome_unknown` requests. Persists owed
+  attempt IDs in optional `job.json` `retry_failed` across budget pauses and
+  interruptions, supports `--raise-limit` together with `--retry-failed`, and
+  reports `eligible_pages`, `requested_pages`, and a plain message.
+- `processing.start_stage: image`: native image-first processing configs that
+  skip `local_text` and `local_ocr` cleanly without dummy local stages, with
+  full validation, export, review HTML, and verification support.
+- `MODEL_RATE_LIMIT` adapter failure code: the built-in `vision` adapter now
+  classifies HTTP 429 that outlasts retry backoff as transient
+  `MODEL_RATE_LIMIT`, keeping HTTP 402 as halting `MODEL_QUOTA`.
+- Disk-grounded parallel file hashing in `pageledger verify` (bypassing session
+  caches) and additive `page_coverage` (`selected_pages`,
+  `completed_image_pages`, `completed_pages`, `failed_pages`, `pending_pages`)
+  partitioning selected pages on passing `verify --json` results.
+
+### Changed
+
+- `MODEL_EMPTY_RESPONSE` and `MODEL_RATE_LIMIT` are transient at job level:
+  an image page retries once automatically, then holds as `provider_failure` so
+  the rest of the document continues.
+- Crossing `max_tokens` or `max_cost_usd` after one or more completed pages
+  now finishes `completed` when no selected page remains pending, and pauses as
+  `paused_budget` (`budget:max_tokens` / `budget:max_cost_usd`) — resumable
+  with `--raise-limit` — when pending pages remain (including mid-batch
+  `local_text` stops).
+
+### Fixed
+
+- Checked `package_sha256` before planning any retry request on both
+  `--retry-failed` and the automatic `MODEL_AUTH` resume path, preventing a
+  different PageLedger build from making a paid call or leaving `job.json`
+  unfinished.
+- Preserved existing halt reasons on `resume --retry-failed` and automatic
+  `MODEL_AUTH` retries unless every blocking stage is resolved.
+
 ## 0.9.1 - 2026-12-11
 
 Fixes from the first days of 0.9.0 in use and the initial Foundry census pilot:

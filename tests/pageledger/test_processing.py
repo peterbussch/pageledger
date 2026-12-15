@@ -1336,9 +1336,12 @@ def test_dollar_cap_is_enforced_within_local_batch(setup, monkeypatch):
     data = yaml.safe_load(setup[1].read_text())
     data["processing"]["limits"]["max_cost_usd"] = 1.0
     setup[1].write_text(yaml.safe_dump(data))
-    assert launch(setup)["status"] == "halted"
+    assert launch(setup)["status"] == "paused_budget"
+    assert read_record(setup[2] / "job.json")["halt_reason"] == "budget:max_cost_usd"
     assert setup[3]["calls"] == [("local_text", 1)]
     assert read_record(setup[2] / "job.json")["usage"]["known_cost_usd"] == 2.0
+    assert resume_job(setup[2], raise_limits={"max_cost_usd": 20.0})["status"] == "completed"
+    assert verify_job(setup[2])["status"] == "pass"
 
 
 def test_initialization_interruption_produces_explicit_halt_without_calls(setup, monkeypatch):
@@ -1544,8 +1547,14 @@ def test_reaching_exact_budget_cap_stops_before_next_local_request(
     config = yaml.safe_load(setup[1].read_text())
     config["processing"]["limits"][limit] = value
     setup[1].write_text(yaml.safe_dump(config))
-    assert launch(setup)["status"] == "halted"
+    paused = launch(setup)
+    assert paused["status"] == "paused_budget"
+    assert read_record(setup[2] / "job.json")["halt_reason"] == f"budget:{limit}"
     assert setup[3]["calls"] == [("local_text", 1)]
+    assert verify_job(setup[2])["status"] == "pass"
+    done = resume_job(setup[2], raise_limits={limit: value * 10})
+    assert done["status"] == "completed"
+    assert setup[3]["calls"][:3] == [("local_text", 1), ("local_text", 2), ("local_text", 3)]
     assert verify_job(setup[2])["status"] == "pass"
 
 

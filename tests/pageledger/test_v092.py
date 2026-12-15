@@ -547,6 +547,7 @@ def test_an_interrupted_retry_keeps_the_halt_and_is_not_made_again(setup, failin
         "status": "halted",
         "halt_reason": halted["halt_reason"],
         "next_action": halted["next_action"],
+        "attempts": ["image-0002:doc_0001_page_0002"],
     }
     _validate_job_schema(setup[2])
     unfinished = verify_job(setup[2])
@@ -608,6 +609,7 @@ def test_a_retry_the_budget_blocks_is_owed_until_the_limit_is_raised(
         "status": "halted",
         "halt_reason": halted["halt_reason"],
         "next_action": halted["next_action"],
+        "attempts": ["image-0003:doc_0001_page_0003"],
     }
     _validate_job_schema(setup[2])
     assert setup[3]["calls"][calls:] == []
@@ -1054,3 +1056,65 @@ def test_job_schema_allows_the_image_start_and_an_owed_retry():
     ]["properties"]
     assert properties["policy"]["properties"]["start_stage"]["enum"] == ["local_text", "image"]
     assert set(properties["retry_failed"]["properties"]) == processing.RETRY_REQUEST_KEYS
+
+
+def test_interrupted_retry_after_publication_does_not_auto_issue_a_second_retry(
+    setup,  # noqa: F811
+    failing,
+):
+    # Crash window (F1): if a process dies after a retry stage fails transiently and
+    # publishes, while `retry_failed` is still on disk, plain resume must settle the
+    # marker without requesting another retry automatically.
+    _roomy(setup)
+    failing[("image", 2)] = AdapterFailure("MODEL_TIMEOUT")
+    assert launch(setup)["status"] == "completed"
+    first_failed_id = _page(_job(setup), 2)["attempts"][-1]["attempt_id"]
+    assert first_failed_id.startswith("image-0002-retry-1:")
+
+    # Run --retry-failed; the new explicit retry attempt also fails transiently.
+    assert resume_job(setup[2], retry_failed=True)["status"] == "completed"
+    second_failed_id = _page(_job(setup), 2)["attempts"][-1]["attempt_id"]
+    assert second_failed_id != first_failed_id
+    assert second_failed_id.startswith("image-0002-retry-2:")
+
+    # Simulate an interruption right before job.pop("retry_failed") by restoring the
+    # marker that was on disk when `-retry-2` published.
+    job = _job(setup)
+    job["retry_failed"] = {
+        "status": "completed",
+        "halt_reason": None,
+        "next_action": job["next_action"],
+        "attempts": [first_failed_id],
+    }
+    job["status"] = "processing"
+    processing._save(job, setup[2])
+
+    calls_before = len(setup[3]["calls"])
+    settled = resume_job(setup[2])
+    assert settled["status"] == "completed"
+    assert setup[3]["calls"][calls_before:] == []
+    after = _job(setup)
+    assert "retry_failed" not in after
+    assert _images(after, 2) == [
+        ("image-0002", "failed"),
+        ("image-0002-retry-1", "failed"),
+        ("image-0002-retry-2", "failed"),
+    ]
+    assert verify_job(setup[2])["status"] == "pass"
+
+
+def test_loader_rejects_malformed_retry_failed_attempts(setup, failing):  # noqa: F811
+    _roomy(setup)
+    failing[("image", 2)] = AdapterFailure("MODEL_TIMEOUT")
+    assert launch(setup)["status"] == "completed"
+    for bad_attempts in ([], [""], ["dup", "dup"], [123], "not-a-list"):
+        job = _job(setup)
+        job["retry_failed"] = {
+            "status": "completed",
+            "halt_reason": None,
+            "next_action": "",
+            "attempts": bad_attempts,
+        }
+        processing._save(job, setup[2])
+        with pytest.raises(ValueError, match="retry request is invalid"):
+            processing._load(setup[2])

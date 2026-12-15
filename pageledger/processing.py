@@ -257,19 +257,22 @@ def _load(root: Path) -> dict:
         for item in relocations
     ):
         raise ValueError("Document job relocations are invalid")
-    request = job.get(
-        "retry_failed", {"status": "completed", "halt_reason": None, "next_action": ""}
-    )
-    if (
-        not isinstance(request, dict)
-        or set(request) != RETRY_REQUEST_KEYS
-        or request["status"] not in {"completed", "halted", "paused_budget"}
-        or not isinstance(request["next_action"], str)
-        or not isinstance(request["halt_reason"], (str, type(None)))
-        or (request["status"] == "halted")
-        != str(request["halt_reason"]).startswith("attempt_stopped:")
-    ):
-        raise ValueError("Document job retry request is invalid")
+    if "retry_failed" in job:
+        request = job["retry_failed"]
+        if (
+            not isinstance(request, dict)
+            or set(request) != RETRY_REQUEST_KEYS
+            or request["status"] not in {"completed", "halted", "paused_budget"}
+            or not isinstance(request["next_action"], str)
+            or not isinstance(request["halt_reason"], (str, type(None)))
+            or (request["status"] == "halted")
+            != str(request["halt_reason"]).startswith("attempt_stopped:")
+            or not isinstance(request["attempts"], list)
+            or not request["attempts"]
+            or any(not isinstance(item, str) or not item for item in request["attempts"])
+            or len(set(request["attempts"])) != len(request["attempts"])
+        ):
+            raise ValueError("Document job retry request is invalid")
     if job.get("config_sha256") != digest(job.get("config")):
         raise ValueError("Document job configuration changed")
     config = job["config"]
@@ -1308,8 +1311,10 @@ NOT_ASKED_AGAIN = frozenset(
 # What `resume --retry-failed` asks again: a failure a new request can end differently,
 # once the provider answers, the quota is restored or the credential is repaired.
 RETRY_FAILED_CODES = TRANSIENT_FAILURES | {"MODEL_AUTH", "MODEL_QUOTA"}
-# The standing a job had when a retry was asked for, kept in job.json while it is owed.
-RETRY_REQUEST_KEYS = {"status", "halt_reason", "next_action"}
+# The standing a job had when a retry was asked for, and the failed attempt IDs
+# eligible at that moment, kept in job.json while the retry is owed.
+RETRY_STANDING_KEYS = {"status", "halt_reason", "next_action"}
+RETRY_REQUEST_KEYS = RETRY_STANDING_KEYS | {"attempts"}
 
 
 def _attempt_allowance(job: dict) -> int:
@@ -1777,13 +1782,17 @@ def _failure_action(job: dict, root: Path, stage: dict) -> str:
     return "retry_local"
 
 
-def _read_past_limit(job: dict, stage: dict, error: Exception) -> bool:
-    """A child that read every page it was given, then stopped on the job's token or cost limit.
+def _read_past_limit(job: dict, root: Path, stage: dict, error: Exception) -> bool:
+    """A child that read one or more pages, left any remaining pages pending, and
+    stopped on the job's token or cost limit.
 
-    Those limits are thresholds checked between calls, so the response that crosses one
-    is kept and its stage did its work. The limit then stops the next page, if there is one.
+    Those limits are thresholds checked between calls, so each completed response is
+    kept, any unstarted pages remain pending for a later stage after a limit raise,
+    and the limit then stops the next page if there is one.
     """
     if not isinstance(error, BudgetExceededError):
+        return False
+    if not (_safe(root, stage["run_path"]) / "checkpoint.json").exists():
         return False
     outcomes = [
         attempt["outcome"]
@@ -1791,7 +1800,11 @@ def _read_past_limit(job: dict, stage: dict, error: Exception) -> bool:
         for attempt in page["attempts"]
         if attempt["run_path"] == stage["run_path"]
     ]
-    return len(outcomes) == len(stage["pages"]) and set(outcomes) == {"completed"}
+    if not outcomes or set(outcomes) != {"completed"}:
+        return False
+    checkpoint = _stage_checkpoint(job, root, stage)
+    states = {checkpoint.records[_page_id(number)]["state"] for number in stage["pages"]}
+    return states <= {"completed", "pending"}
 
 
 def _nothing_read(attempt: dict) -> bool:
@@ -1913,7 +1926,7 @@ def _execute_stages(
             stage,
             error,
             "continue"
-            if _read_past_limit(job, stage, error)
+            if _read_past_limit(job, root, stage, error)
             else _failure_action(job, root, stage),
         )
         for stage, error in failed
@@ -2025,21 +2038,27 @@ def _superseded(job: dict, stage: dict, number: int) -> bool:
     )
 
 
-def _retry_failed_stages(job: dict) -> list[dict]:
-    """The reads `resume --retry-failed` requests again, one page each.
+def _retry_failed_items(
+    job: dict, allowed_attempts: set[str] | None = None
+) -> list[tuple[dict, str]]:
+    """The reads `resume --retry-failed` requests again, with their failed attempt IDs.
 
     A page is eligible when no person has reviewed it and its latest attempt failed
     with nothing read, in a way a new request can end differently: a code in
     RETRY_FAILED_CODES, or an adapter's subprocess that timed out. That leaves out a
     refusal or a cut-off reading (NOT_ASKED_AGAIN), a page read in tiles some of which
-    were paid for, and a request whose outcome is unknown.
+    were paid for, and a request whose outcome is unknown. When `allowed_attempts` is
+    given, only those recorded failed attempt IDs remain owed so an interrupted retry
+    cannot automatically trigger another retry on plain resume.
     """
     stages = {stage["stage_id"]: stage for stage in job["stages"]}
-    result: list[dict] = []
+    result: list[tuple[dict, str]] = []
     for page in job["pages"]:
         if page.get("review") or not page["attempts"]:
             continue
         attempt = page["attempts"][-1]
+        if allowed_attempts is not None and attempt["attempt_id"] not in allowed_attempts:
+            continue
         failure = attempt.get("failure") or {}
         stage = stages[attempt["attempt_id"].split(":")[0]]
         if (
@@ -2050,8 +2069,13 @@ def _retry_failed_stages(job: dict) -> list[dict]:
             and _nothing_read(attempt)
             and not _superseded(job, stage, page["page_number"])
         ):
-            result.append({**stage, "pages": [page["page_number"]]})
+            result.append(({**stage, "pages": [page["page_number"]]}, attempt["attempt_id"]))
     return result
+
+
+def _retry_failed_stages(job: dict, allowed_attempts: set[str] | None = None) -> list[dict]:
+    """The reads `resume --retry-failed` requests again, one page each."""
+    return [stage for stage, _ in _retry_failed_items(job, allowed_attempts)]
 
 
 def _stops(job: dict, root: Path) -> list[dict]:
@@ -2130,18 +2154,22 @@ def _retry_request_refusal(job: dict) -> str | None:
 
 
 def _restore_standing(job: dict, request: dict) -> None:
-    job.update({key: request[key] for key in sorted(RETRY_REQUEST_KEYS)})
+    job.update({key: request[key] for key in sorted(RETRY_STANDING_KEYS)})
 
 
 def _retry_requested(job: dict, root: Path, adapter_path: Path | None) -> bool:
     """Make the requests a `resume --retry-failed` still owes. False when the job stops here.
 
     The request stays in job.json while a raisable limit or a stage that could not
-    start holds it back, so the next resume makes it. Otherwise it ends here: a job
-    that was halted stays halted, for the reason it had, unless its stop is resolved.
+    start holds it back, so the next resume makes it. Only the failed attempt IDs
+    recorded in `job["retry_failed"]["attempts"]` are owed, so an interruption after a
+    retry stage publishes cannot automatically request a second retry on plain resume.
+    Otherwise it ends here: a job that was halted stays halted, for the reason it had,
+    unless its stop is resolved.
     """
+    allowed = set(job["retry_failed"]["attempts"])
     groups: dict[str, list[dict]] = {}
-    for stage in _retry_failed_stages(job):
+    for stage in _retry_failed_stages(job, allowed):
         groups.setdefault(stage["stage"], []).append(stage)
     for name, stages in groups.items():
         if not _retry(job, root, stages, adapter_path, _batching(job, name)[1]):
@@ -2256,9 +2284,19 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                 planned = _planning(job, root, name, batch, plans, started)
                 if not _execute_stages(job, root, planned, adapter_path, concurrent):
                     return _publish(job, root)
-                # A failure that lets the job go on stops new starts in its batch; the
-                # pages never started still go to this stage.
-                groups = [numbers for numbers in batch if numbers not in started] + groups
+                # A failure or mid-stage budget stop that lets the job go on stops new
+                # starts in its batch; any unstarted pages still go to this stage.
+                remaining = [numbers for numbers in batch if numbers not in started]
+                if name == "local_text":
+                    started_pages = {n for item in started for n in item}
+                    still_pending = [
+                        p["page_number"]
+                        for p in job["pages"]
+                        if p["next_action"] == name and p["page_number"] in started_pages
+                    ]
+                    if still_pending:
+                        remaining = [still_pending] + remaining
+                groups = remaining + groups
             if stop:
                 _stop_for_budget(job, stop)
                 return _publish(job, root)
@@ -2356,12 +2394,17 @@ def _resume_job(
         _refresh(job, root)
         owed = "retry_failed" in job
         refusal = _retry_request_refusal(job) if retry_failed and not owed else None
-        eligible = _retry_failed_stages(job) if retry_failed or owed else []
+        allowed = set(job["retry_failed"]["attempts"]) if owed else None
+        eligible_items = _retry_failed_items(job, allowed) if retry_failed or owed else []
+        eligible = [stage for stage, _ in eligible_items]
         known = {stage["stage_id"] for stage in job["stages"]}
         request = None
-        if retry_failed and not owed and refusal is None and eligible:
+        if retry_failed and not owed and refusal is None and eligible_items:
             _refuse_changed_package(job)
-            request = {key: job[key] for key in sorted(RETRY_REQUEST_KEYS)}
+            request = {
+                **{key: job[key] for key in sorted(RETRY_STANDING_KEYS)},
+                "attempts": [attempt_id for _, attempt_id in eligible_items],
+            }
         if raise_limits:
             _raise_limits(job, raise_limits, retrying=request is not None)
         if request is not None:
@@ -2390,7 +2433,7 @@ def _resume(job: dict, root: Path, adapter_path: Path | None) -> dict:
         auth = _halted_auth_stages(job)
         if auth:
             _refuse_changed_package(job)
-            standing = {key: job[key] for key in sorted(RETRY_REQUEST_KEYS)}
+            standing = {key: job[key] for key in sorted(RETRY_STANDING_KEYS)}
             concurrent = _batching(job, auth[0]["stage"])[1]
             if not _retry(job, root, auth, adapter_path, concurrent):
                 return _publish(job, root)
