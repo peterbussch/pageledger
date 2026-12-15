@@ -1010,6 +1010,158 @@ def test_failed_request_evidence_rejects_non_jpeg_and_partial_evidence_smuggling
         Checkpoint(partial_out, existing=True, verify_sources=False)
 
 
+def test_repeated_structured_json_with_permuted_keys_verifies(tmp_path, monkeypatch):
+    """Three equivalent JSON dict readings with permuted keys trigger repeated_page_text and verify."""
+    source = tmp_path / "three.txt"
+    source.write_text("p1\fp2\fp3\n", encoding="utf-8")
+    config = tmp_path / "pageledger.yml"
+    config.write_text(
+        'schema_version: "0.1"\ntaxonomy:\n  page_types:\n    prose:\n'
+        "      default_action: transcribe_text\nrun:\n  adapter: text\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run"
+    payloads = [
+        {"a": 1, "b": 2},
+        {"b": 2, "a": 1},
+        {"b": 2, "a": 1},
+    ]
+
+    class PermutedJsonAdapter(adapters.TextAdapter):
+        def extract(self, source, *, page_id, page_number, action, prompt):
+            return adapters.ExtractionResult(
+                content=payloads[page_number - 1],
+                format="json",
+                confidence=None,
+                model="json-repeat-test",
+                warnings=[],
+                usage={"pages": 1, "tokens": 2},
+            )
+
+    monkeypatch.setattr(runner, "load_adapter", lambda *a: PermutedJsonAdapter())
+    runner.run(inputs=[source], config_path=config, out_dir=out, dry_run=False)
+    qualities = [
+        json.loads(line)
+        for line in (out / "quality.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert all("repeated_page_text" in entry["warnings"] for entry in qualities)
+    report = verify_run(out)
+    assert report["status"] == "pass", report
+
+
+def test_absolute_and_parent_traversal_declared_artifact_paths_fail(tmp_path):
+    """Declared artifacts cannot bypass symlink checks via absolute paths or '..' segments."""
+    out = _text_run(tmp_path)
+    (out / "sub").mkdir()
+    hidden_cost = out / ".hidden_cost.json"
+    (out / "cost.json").rename(hidden_cost)
+    link_cost = out / "cost_link.json"
+    link_cost.symlink_to(hidden_cost.name)
+    try:
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        for bad_path in (
+            "sub/../cost_link.json",
+            str(link_cost.resolve().parent / "cost_link.json"),
+        ):
+            mutated = json.loads(json.dumps(manifest))
+            mutated["artifacts"]["cost"] = bad_path
+            with _tampered(out / "manifest.json", lambda _, m=mutated: json_text(m).encode()):
+                report = verify_run(out, check_external_sources=False)
+            assert report["status"] == "fail", bad_path
+            assert "artifact_path_invalid" in _codes(report), bad_path
+    finally:
+        link_cost.unlink()
+        hidden_cost.rename(out / "cost.json")
+
+
+def test_checkpoint_documents_reject_malformed_duplicate_and_conflicting_entries(setup):  # noqa: F811
+    """_check_recovery_records strictly validates every checkpoint.json document and page."""
+    job_root = _job(setup)
+    child = _children(job_root)[0]
+    cp_file = child / "checkpoint.json"
+    original_bytes = cp_file.read_bytes()
+    original_cp = read_record(cp_file)
+
+    try:
+        # 1. Extra malformed document entry alongside valid documents.
+        bad_doc = json.loads(json.dumps(original_cp))
+        bad_doc["documents"].append({"source": "bogus", "pages": "not-a-list"})
+        write_record(cp_file, bad_doc)
+        assert "checkpoint_invalid" in _codes(verify_run(child, check_external_sources=False))
+
+        # 2. Duplicate page_id entry.
+        dup_page = json.loads(json.dumps(original_cp))
+        dup_page["documents"][0]["pages"].append(dict(dup_page["documents"][0]["pages"][0]))
+        write_record(cp_file, dup_page)
+        assert "checkpoint_invalid" in _codes(verify_run(child, check_external_sources=False))
+
+        # 3. Conflicting page action metadata vs route-map.yml.
+        conflict = json.loads(json.dumps(original_cp))
+        conflict["documents"][0]["pages"][0]["action"] = "skip"
+        write_record(cp_file, conflict)
+        assert "checkpoint_invalid" in _codes(verify_run(child, check_external_sources=False))
+    finally:
+        cp_file.write_bytes(original_bytes)
+    assert verify_job(job_root)["status"] == "pass"
+
+
+def test_retry_after_budget_exceeded_fails_on_legacy_run_log(tmp_path):
+    """A retry recorded after budget_exceeded is rejected even when max_retries >= 1."""
+    source = tmp_path / "doc.txt"
+    source.write_text("page one\fpage two\fpage three\n", encoding="utf-8")
+    config = tmp_path / "pageledger.yml"
+    config.write_text(
+        'schema_version: "0.1"\n'
+        "taxonomy:\n"
+        "  page_types:\n"
+        "    prose:\n"
+        "      default_action: transcribe_text\n"
+        "run:\n"
+        "  adapter: text\n"
+        "  retry:\n"
+        "    max_retries: 1\n"
+        "  pricing:\n"
+        "    cost_per_page: 50.0\n"
+        "  budget:\n"
+        "    max_usd: 75\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "budget-run"
+    with pytest.raises(RuntimeError):
+        runner.run(inputs=[source], config_path=config, out_dir=out, dry_run=False)
+    assert verify_run(out)["status"] == "pass"
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    manifest.pop("artifact_sha256")
+    manifest["pageledger_version"] = "0.10.0"
+    route = yaml.safe_load((out / "route-map.yml").read_text(encoding="utf-8"))
+    route["pageledger_version"] = "0.10.0"
+    entries = [
+        json.loads(line) for line in (out / "run.log").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(entry["status"] == "budget_exceeded" for entry in entries)
+    forged_retry = {
+        "schema_version": manifest["schema_version"],
+        "timestamp": "2026-12-15T00:00:01Z",
+        "level": "WARNING",
+        "run_id": manifest["run_id"],
+        "page_id": entries[-1]["page_id"],
+        "adapter": "text",
+        "status": "retry",
+        "attempt": 1,
+        "max_retries": 1,
+        "error": {"status": "retry", "message": "impossible retry after budget_exceeded"},
+    }
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(manifest).encode()),
+        _tampered(out / "route-map.yml", lambda _: yaml_text(route).encode()),
+        _tampered(out / "run.log", lambda _: jsonl_text([*entries, forged_retry]).encode()),
+    ):
+        report = verify_run(out)
+    assert report["status"] == "fail"
+    assert "run_log_mismatch" in _codes(report)
+
+
 def _text_run(tmp_path: Path) -> Path:
     source = tmp_path / "doc.txt"
     source.write_text("short\fa second clean page of text\n", encoding="utf-8")

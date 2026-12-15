@@ -391,7 +391,12 @@ def verify_run(
                 artifact=key,
             )
             continue
-        if _has_symlink_component(root, relative):
+        declared_path = Path(relative)
+        if (
+            not declared_path.is_absolute()
+            and ".." not in declared_path.parts
+            and _has_symlink_component(root, relative)
+        ):
             _add(
                 errors,
                 "artifact_path_invalid",
@@ -413,6 +418,14 @@ def verify_run(
                 errors,
                 "artifact_path_invalid",
                 f"Artifact path escapes the run directory: {relative}",
+                artifact=relative,
+            )
+            continue
+        if declared_path.is_absolute() or ".." in declared_path.parts:
+            _add(
+                errors,
+                "artifact_path_invalid",
+                f"Artifact path must be a relative path without parent traversal: {relative}",
                 artifact=relative,
             )
             continue
@@ -1359,19 +1372,34 @@ def _check_derived(
     strict_alignment = written is None or written >= _NORMALIZED_RULES_SINCE
     alignments = derived if strict_alignment else {**derived, **normalized}
 
-    repeated_keys: dict[str, str] = {}
+    repeated_keys_raw: dict[str, str] = {}
+    repeated_keys_structured: dict[str, str] = {}
     for page_id, raw_file in verified_raw.items():
+        prov_entry = provenance.get(page_id)
+        prov_result = prov_entry.get("result") if isinstance(prov_entry, dict) else None
+        raw_format = prov_result.get("format") if isinstance(prov_result, dict) else None
         try:
-            key = repeated_text_key(raw_file.read_bytes().decode("utf-8"))
+            raw_text = raw_file.read_bytes().decode("utf-8")
         except (OSError, UnicodeError):
-            key = None
-        if key is not None:
-            repeated_keys[page_id] = key
-    key_counts = Counter(repeated_keys.values())
-    repeated_pages = {
+            continue
+        candidates = _quality_candidates(raw_text, raw_format)
+        raw_key = repeated_text_key(candidates[0])
+        if raw_key is not None:
+            repeated_keys_raw[page_id] = raw_key
+        structured_key = repeated_text_key(candidates[-1])
+        if structured_key is not None:
+            repeated_keys_structured[page_id] = structured_key
+    raw_key_counts = Counter(repeated_keys_raw.values())
+    structured_key_counts = Counter(repeated_keys_structured.values())
+    repeated_pages_raw = {
         page_id
-        for page_id, key in repeated_keys.items()
-        if key_counts[key] >= _REPEATED_TEXT_MIN_PAGES
+        for page_id, key in repeated_keys_raw.items()
+        if raw_key_counts[key] >= _REPEATED_TEXT_MIN_PAGES
+    }
+    repeated_pages_structured = {
+        page_id
+        for page_id, key in repeated_keys_structured.items()
+        if structured_key_counts[key] >= _REPEATED_TEXT_MIN_PAGES
     }
 
     run_writer = manifest.get("pageledger_version")
@@ -1403,7 +1431,8 @@ def _check_derived(
                 verified_path,
                 manifest,
                 configuration,
-                page_id in repeated_pages,
+                page_id in repeated_pages_raw,
+                page_id in repeated_pages_structured,
                 run_writer,
                 errors,
                 warnings,
@@ -1627,6 +1656,18 @@ def _check_run_log(
                     line_number=line_number,
                 )
                 continue
+            if budget_exceeded_count > 0:
+                _add(
+                    errors,
+                    "run_log_duplicate" if status == "budget_exceeded" else "run_log_mismatch",
+                    f"Run log records {status!r} after budget_exceeded",
+                    artifact=artifact,
+                    line_number=line_number,
+                    page_id=page_id,
+                )
+                if status == "budget_exceeded":
+                    budget_exceeded_count += 1
+                continue
             if status == "retry":
                 attempt = entry.get("attempt")
                 entry_max_retries = entry.get("max_retries")
@@ -1808,7 +1849,8 @@ def _check_quality_from_raw(
     raw_path: Path,
     manifest: dict[str, Any],
     configuration: PageLedgerConfig,
-    is_repeated: bool,
+    is_repeated_raw: bool,
+    is_repeated_structured: bool,
     run_writer: Any,
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
@@ -1854,6 +1896,20 @@ def _check_quality_from_raw(
         raw_text = raw_path.read_bytes().decode("utf-8")
         raw_format = result.get("format") if isinstance(result, dict) else None
         candidates = _quality_candidates(raw_text, raw_format)
+        is_runner_json_object = False
+        if raw_format == "json":
+            try:
+                parsed_json = json.loads(raw_text)
+                is_runner_json_object = not isinstance(parsed_json, str) and (
+                    raw_text == json.dumps(parsed_json, ensure_ascii=False, allow_nan=False)
+                )
+            except (TypeError, ValueError):
+                is_runner_json_object = False
+        candidate_pairs: list[tuple[str, bool]] = [(candidates[0], is_repeated_raw)]
+        if len(candidates) > 1:
+            candidate_pairs.append((candidates[1], is_repeated_structured))
+        elif is_runner_json_object and is_repeated_structured != is_repeated_raw:
+            candidate_pairs.append((candidates[0], is_repeated_structured))
     except (*_DERIVATION_ERRORS, OSError) as exc:
         _add(
             errors,
@@ -1878,7 +1934,7 @@ def _check_quality_from_raw(
     recorded_warnings = entry["warnings"]
 
     best_issues: list[tuple[bool, tuple[int, ...], str, dict[str, Any]]] | None = None
-    for text in candidates:
+    for text, is_repeated in candidate_pairs:
         issues: list[tuple[bool, tuple[int, ...], str, dict[str, Any]]] = []
         try:
             character_count = len(text)
@@ -2234,23 +2290,39 @@ def _check_recovery_records(
             manifest["config"].get("sha256") if isinstance(manifest.get("config"), dict) else None
         )
         cp_docs = cp_job.get("documents")
-        cp_page_ids = (
-            {
-                page["page_id"]
-                for doc in cp_docs
-                if isinstance(doc, dict) and isinstance(doc.get("pages"), list)
-                for page in doc["pages"]
-                if isinstance(page, dict) and isinstance(page.get("page_id"), str)
-            }
-            if isinstance(cp_docs, list)
-            else None
-        )
+        if not isinstance(cp_docs, list):
+            raise ValueError("checkpoint.json documents must be a list")
+        cp_pages: dict[str, dict[str, Any]] = {}
+        for doc in cp_docs:
+            if not isinstance(doc, dict) or not isinstance(doc.get("pages"), list):
+                raise ValueError("checkpoint.json contains a malformed document entry")
+            for page in doc["pages"]:
+                if (
+                    not isinstance(page, dict)
+                    or not isinstance(page.get("page_id"), str)
+                    or not page["page_id"]
+                ):
+                    raise ValueError("checkpoint.json contains a malformed page entry")
+                pid = page["page_id"]
+                if pid in cp_pages:
+                    raise ValueError(f"checkpoint.json contains duplicate page_id {pid}")
+                cp_pages[pid] = page
         if (
             cp_job.get("run_id") != run_id
             or cp_job.get("config_sha256") != config_sha
-            or cp_page_ids != set(route_pages)
+            or set(cp_pages) != set(route_pages)
         ):
             raise ValueError("checkpoint.json disagrees with manifest.json or route-map.yml")
+        for pid, cp_page in cp_pages.items():
+            route_page = route_pages[pid]
+            if (
+                not _same_json(cp_page.get("page_number"), route_page.get("page_number"))
+                or cp_page.get("action") != route_page.get("action")
+                or cp_page.get("type") != route_page.get("type")
+            ):
+                raise ValueError(
+                    f"checkpoint.json page metadata disagrees with route-map.yml for {pid}"
+                )
         if not cp_dir.is_dir() or not pages_dir.is_dir():
             raise ValueError("Recovery page records are missing or unsafe")
         for cp_entry in sorted(cp_dir.iterdir()):
