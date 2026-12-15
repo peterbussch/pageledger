@@ -31,6 +31,15 @@ def _file_sig(path: Path) -> _FileSig | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _file_sig_or_raise(path: Path) -> _FileSig | None:
+    """Stat signature that returns None only for a missing path and lets I/O errors rise."""
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _dir_sig(path: Path) -> _DirSig | None:
     try:
         entries: list[tuple[str, int, int, int, int]] = []
@@ -163,7 +172,7 @@ class SessionCache:
 
         resolved = str(path.resolve())
         with self._source_lock:
-            signature = _file_sig(path)
+            signature = _file_sig_or_raise(path)
             if signature is None:
                 raise FileNotFoundError(f"Source is missing: {path}")
             key = (resolved, signature)
@@ -175,7 +184,7 @@ class SessionCache:
                     raise ValueError("Document job source changed or is missing")
                 return data, digest
             data, digest = read_verified(path, sha256)
-            after = _file_sig(path)
+            after = _file_sig_or_raise(path)
             if after != signature:
                 raise ValueError("Document job source changed or is missing")
             with self._lock:

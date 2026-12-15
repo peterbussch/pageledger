@@ -500,6 +500,51 @@ def test_an_equal_raise_on_a_paused_job_is_still_refused(setup):
     assert _tree(root) == before
 
 
+def test_interrupted_retry_after_earlier_add_pages_cannot_bypass_raise_limit(setup):
+    """Repeating an already-selected --add-pages range during an interrupted
+    --retry-failed run must not unlock --raise-limit on a non-paused job."""
+    _source, _config, root, shared = setup
+    shared["defective"] = set()
+    _limits(setup, max_attempt_pages=10, max_image_pages=10)
+    launch(setup, pages="1")
+    assert resume_job(root, add_pages="2")["status"] == "completed"
+
+    job = _job(root)
+    attempt_id = _page(job, 1)["attempts"][0]["attempt_id"]
+    job["status"] = "processing"
+    job["retry_failed"] = {
+        "status": "completed",
+        "halt_reason": None,
+        "next_action": job["next_action"],
+        "attempts": [attempt_id],
+    }
+    write_record(root / "job.json", job)
+    before = _tree(root)
+
+    with pytest.raises(ValueError, match="Limits can be raised only"):
+        resume_job(root, add_pages="2", raise_limits={"max_attempt_pages": 25})
+    assert _tree(root) == before
+
+
+def test_processing_job_after_completed_add_pages_cannot_bypass_raise_limit(setup):
+    """Even without retry_failed, repeating an already-completed expansion when no
+    added page or post-expansion stage is unfinished must refuse --raise-limit."""
+    _source, _config, root, shared = setup
+    shared["defective"] = set()
+    _limits(setup, max_attempt_pages=10, max_image_pages=10)
+    launch(setup, pages="1")
+    assert resume_job(root, add_pages="2")["status"] == "completed"
+
+    job = _job(root)
+    job["status"] = "processing"
+    write_record(root / "job.json", job)
+    before = _tree(root)
+
+    with pytest.raises(ValueError, match="Limits can be raised only"):
+        resume_job(root, add_pages="2", raise_limits={"max_attempt_pages": 25})
+    assert _tree(root) == before
+
+
 def test_reviews_made_before_the_expansion_survive_it(setup, tmp_path):
     source, _config, root, _shared = setup
     _limits(setup, max_image_pages=10, max_attempt_pages=40)

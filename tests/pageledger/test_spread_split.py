@@ -955,6 +955,41 @@ def test_a_read_error_on_resume_is_named_and_changes_nothing(tmp_path, monkeypat
     assert verify_job(out)["status"] == "pass"
 
 
+def test_a_stat_eio_on_resume_is_named_and_changes_nothing(tmp_path, monkeypatch):
+    """An EIO raised during stat() on a spread source must surface the system
+    error rather than collapsing into a missing-source error."""
+    sizes = [(400.0, 200.0)] * 2
+    source = _pdf(tmp_path, sizes)
+    config = _config(tmp_path, stages={**TWO_STAGES, "limits": {"max_attempt_pages": 5}})
+    calls: list = []
+    renders: list = []
+    _fakes(monkeypatch, sizes, calls, renders)
+    _staged(monkeypatch, calls)
+    out = tmp_path / "job"
+    assert process(source=source, config_path=config, out_dir=out)["status"] == "paused_budget"
+    before = _tree(out)
+    renders.clear()
+
+    real_stat = Path.stat
+    target = source.resolve()
+
+    def failing_stat(self, *args, **kwargs):
+        if self == source or self == target:
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", failing_stat)
+        with pytest.raises(ValueError, match="could not be read: Input/output error") as refusal:
+            resume_job(out, raise_limits={"max_attempt_pages": 40})
+    assert str(source) in str(refusal.value)
+    assert "changed or is missing" not in str(refusal.value)
+    assert renders == [] and _tree(out) == before
+
+    assert resume_job(out, raise_limits={"max_attempt_pages": 40})["status"] == "completed"
+    assert verify_job(out)["status"] == "pass"
+
+
 def test_a_missing_source_is_still_called_missing(tmp_path, monkeypatch):
     sizes = [(400.0, 200.0)]
     source = _pdf(tmp_path, sizes)

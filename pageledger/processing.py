@@ -2792,12 +2792,10 @@ def _resume_job(
                 retrying=request is not None,
                 reopening=bool(added),
                 # The same --add-pages command again, after it recorded its pages and
-                # was interrupted before it read them.
+                # was interrupted before it finished reading them (never during a retry).
                 repeating=add_pages is not None
                 and not added
-                and job["status"] == "processing"
-                and bool(history)
-                and set(history[-1]["added"]).issubset(already),
+                and _is_interrupted_add_pages(job, root, history, already),
             )
         if request is not None:
             # Kept in job.json from before the first call until it is settled, so an
@@ -2815,6 +2813,30 @@ def _resume_job(
             result["added_pages"] = added
             result["already_selected"] = already
         return result
+
+
+def _is_interrupted_add_pages(
+    job: dict, root: Path, history: list[dict], already: list[int]
+) -> bool:
+    """Whether the job is mid-interruption from its latest --add-pages expansion."""
+    if job["status"] != "processing" or not history:
+        return False
+    if "retry_failed" in job or _owed_retries(job, root):
+        return False
+    latest = history[-1]
+    latest_added = set(latest["added"])
+    if not latest_added.issubset(already):
+        return False
+    has_pending_added = any(
+        page["page_number"] in latest_added and page["disposition"] == "pending"
+        for page in job["pages"]
+    )
+    stage_offset = latest["before"]["stages"]
+    has_unfinished_stage = any(
+        stage["status"] != "completed" and bool(set(stage["pages"]) & latest_added)
+        for stage in job["stages"][stage_offset:]
+    )
+    return has_pending_added or has_unfinished_stage
 
 
 def _resume(job: dict, root: Path, adapter_path: Path | None) -> dict:
