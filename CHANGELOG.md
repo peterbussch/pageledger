@@ -62,10 +62,13 @@ verify unchanged.
   downgrade both versions. In a hashless legacy run without recovery records
   and without `artifact_sha256` (written before 0.10.1), only quality fields
   not recorded in `provenance.jsonl` or derivable from the raw reading alone
-  (`embedded_character_count` paired with consistent delta/ratio, and
-  `confidence_detail` alongside its derived `low_confidence` warning) remain
-  unanchored without the source PDF or an external manifest hash; 0.10.1+ runs
-  bind `quality.jsonl` via `artifact_sha256`.
+  (`embedded_character_count` paired with consistent delta/ratio,
+  `confidence_detail` alongside its derived `low_confidence` warning, and on
+  `format="json"` runs where `provenance.jsonl` does not distinguish whether an
+  identically formatted JSON payload originated as a `str` or `dict`,
+  `repeated_page_text` under either interpretation) remain unanchored without
+  the source PDF or an external manifest hash; 0.10.1+ runs bind `quality.jsonl`
+  via `artifact_sha256`.
 - A failed request leaves no record of the image it sent, and adapters choose
   their own file names. So in a run with a failed request, or a page whose
   outcome is unknown, an added JPEG directly in `evidence/` is still accepted.
