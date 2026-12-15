@@ -44,6 +44,7 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
         "lexicon",
         "contest",
         "tiling",
+        "spread_split",
         "start_stage",
     }
     if unknown:
@@ -104,6 +105,17 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
             raise ValueError(f"processing.{name} requires an explicit local_ocr stage")
     local_image = "local_image" in result
     tiling = _tiling(value.get("tiling"), result)
+    spread_value = value.get("spread_split")
+    spread = None
+    if spread_value is not None:
+        from .spread_split import settings as spread_settings
+
+        spread = spread_settings(spread_value)
+    if tiling and spread:
+        raise ValueError(
+            "processing.tiling cannot be combined with processing.spread_split: "
+            "tiles are planned on whole PDF pages"
+        )
     limits = value.get("limits", {})
     keys = {"max_attempt_pages", "max_image_pages", "max_tokens", "max_cost_usd"}
     if local_image:
@@ -206,6 +218,8 @@ def processing_config(data: dict[str, Any], *, pdf: bool) -> dict[str, Any]:
         result["contest"] = dict(contest)
     if tiling:
         result["tiling"] = tiling
+    if spread is not None:
+        result["spread_split"] = spread
     if start != "local_text":
         result["start_stage"] = start
     return result

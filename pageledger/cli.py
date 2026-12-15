@@ -733,6 +733,13 @@ def build_parser() -> argparse.ArgumentParser:
         "failed with nothing read, in a way a new request can change; says what it requested",
     )
     resume_parser.add_argument(
+        "--add-pages",
+        metavar="RANGE",
+        default=None,
+        help="Add source pages to a document job and read them, e.g. '21-40'; pages already "
+        "selected stay as they are",
+    )
+    resume_parser.add_argument(
         "--json", action="store_true", dest="json_output", help="Print the result as JSON"
     )
 
@@ -1595,13 +1602,16 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                 adapter_path=args.adapter_path,
                 raise_limits=raised,
                 retry_failed=args.retry_failed,
+                add_pages=args.add_pages,
                 progress=progress,
                 trust_endpoints=args.trust_endpoint,
             )
         finally:
             progress.clear()
-    elif raised or args.retry_failed:
-        option = "--raise-limit" if raised else "--retry-failed"
+    elif raised or args.retry_failed or args.add_pages is not None:
+        option = (
+            "--raise-limit" if raised else "--retry-failed" if args.retry_failed else "--add-pages"
+        )
         raise ValueError(f"{option} applies to document jobs made by pageledger process")
     else:
         result = resume(
@@ -1610,6 +1620,10 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     if args.json_output:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     elif job and result.get("report"):
+        if result.get("added_pages"):
+            print("Added source pages: " + ", ".join(map(str, result["added_pages"])))
+        elif "added_pages" in result:
+            print("Added source pages: none (all requested pages were already selected)")
         if "retry_failed" in result:
             print(result["retry_failed"]["message"])
         _print_job_summary(args.run_dir)

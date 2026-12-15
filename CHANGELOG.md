@@ -3,6 +3,33 @@
 Release changes follow the [artifact compatibility policy](docs/run-manifest-spec.md#compatibility-policy)
 and, from 1.0, [stability](docs/stability.md).
 
+## 0.10.0 - 2026-12-14
+
+Append-only page selection for document jobs and native, in-memory PDF spread
+cuts. Artifacts remain at `schema_version: "0.1"`; additions are optional and
+older jobs and runs remain readable.
+
+### Added
+
+- `resume --add-pages RANGE` extends a completed or budget-paused job under its
+  original source and policy. `selection_history` binds each expansion to the
+  prior selection, stage plans and disk-verified readings. It can be combined
+  with `--raise-limit`; halted jobs and jobs with an owed retry are refused.
+- `processing.spread_split` maps wide PDF pages to left and right cut pages in
+  reading order, with optional `keep_whole` ranges for fold-out pages. Geometry,
+  crop images, child-run inputs and provenance retain the original PDF hash and
+  page locator. Rendering uses Poppler and temporary in-memory carriers; sources
+  above 2 GiB and incomplete reads fail closed.
+
+### Limits
+
+- Spread verification checks the retained source, map, child bindings and
+  evidence without re-rendering each crop. The review view renders the recorded
+  box from the archival PDF for a person to compare.
+- `pdf_text` does not divide a PDF text layer between halves; it returns a blank
+  reading. The feature does not detect gutters, and cuts at the media-box
+  midline. Use `keep_whole` for pages that must remain intact.
+
 ## 0.9.2 - 2026-12-14
 
 Retry recovery, image-first jobs, resumable budget boundaries, parallel

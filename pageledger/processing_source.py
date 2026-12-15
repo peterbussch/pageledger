@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import io
 from pathlib import Path
 
 from . import adapters
@@ -72,10 +73,11 @@ def require_pdf_support() -> None:
         ) from None
 
 
-def inspect_source(source: Path) -> tuple[int, dict]:
+def inspect_source(source: Path, *, data: bytes | None = None) -> tuple[int, dict]:
     if source.suffix.lower() != ".pdf":
         return len(text_pages(source)), {"status": "none", "count": 0}
-    with source.open("rb") as stream:
+    stream = io.BytesIO(data) if data is not None else source.open("rb")
+    with stream:
         # Reading the page list here surfaces a needed password or missing AES
         # support as a typed diagnostic before the inventory checks below.
         with _reading_pdf(source) as open_pdf:

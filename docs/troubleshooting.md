@@ -29,6 +29,17 @@ If a selected page is past the end, PageLedger names that page and the source's
 page count. Correct the `--pages` range; for example, a 124-page source cannot
 include page 125.
 
+`resume --add-pages` accepts source-page ranges only on completed or
+budget-paused document jobs. Resume a job still marked `processing` first. A
+halted or failed job, an owed `--retry-failed` request, or a source changed
+since processing began prevents expansion. A bad range starts with
+`--add-pages:`; check the original source's page count.
+
+For a `processing.spread_split` job, Poppler must report the recorded source
+page boxes. A PDF over 2 GiB, a short read, changed source bytes, or missing
+page geometry is refused before any crop reaches an adapter. Keep the archival
+PDF with the job so `verify` and the review view can check it.
+
 ## "is not a PDF, a page image or UTF-8 text"
 
 `process` decides what kind of source it has before the job exists. A source

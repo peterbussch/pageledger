@@ -31,7 +31,10 @@
       "description": "Stable identifier for this run (e.g. 'run-20260619T193000000000Z')."
     },
     "parent_run_id": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Previous run identifier if this is a rerun. Null for first runs."
     },
     "run_depth": {
@@ -39,54 +42,209 @@
       "minimum": 0,
       "description": "Zero-based rerun generation. Optional for compatibility with older schema-0.1 artifacts; current writers always emit it."
     },
-    "replay_schema_version": { "type": "string", "const": "0.1" },
-    "baseline_run_id": { "type": "string", "minLength": 1 },
-    "bundle_manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "outcome": { "type": "string", "enum": ["exact", "evidence_compared", "deterministic_mismatch"] },
+    "replay_schema_version": {
+      "type": "string",
+      "const": "0.1"
+    },
+    "baseline_run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bundle_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "exact",
+        "evidence_compared",
+        "deterministic_mismatch"
+      ]
+    },
     "execution_mode": {
       "type": "string",
       "description": "Execution mode.",
-      "enum": ["dry_run", "execute"]
+      "enum": [
+        "dry_run",
+        "execute"
+      ]
     },
     "started_at": {
       "type": "string",
       "description": "Run start time in UTC ISO 8601 format."
     },
     "completed_at": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Run completion time in UTC ISO 8601 format. Null if run did not complete."
     },
     "status": {
       "type": "string",
       "description": "Run status.",
-      "enum": ["completed", "failed", "partial"]
+      "enum": [
+        "completed",
+        "failed",
+        "partial"
+      ]
     },
     "inputs": {
       "type": "array",
       "description": "Source files processed in this run.",
       "items": {
         "type": "object",
-        "required": ["path", "sha256", "page_count"],
+        "required": [
+          "path",
+          "sha256",
+          "page_count"
+        ],
         "properties": {
-          "path": { "type": "string" },
-          "sha256": { "type": "string", "description": "SHA-256 hex digest of the source file; for page images, of the canonical page manifest." },
-          "page_count": { "type": "integer", "minimum": 1 },
-          "pages": { "type": "string", "description": "Page selection this run extracted from the source (e.g. '1-8,81'), when --pages was used. page_count stays the source's full size." },
-          "kind": { "const": "page_images", "description": "Present when the source is an image file or a folder of page images." },
-          "iiif": { "$ref": "#/$defs/iiif_snapshot" },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 hex digest of the source file; for page images, of the canonical page manifest."
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "pages": {
+            "type": "string",
+            "description": "Page selection this run extracted from the source (e.g. '1-8,81'), when --pages was used. page_count stays the source's full size."
+          },
+          "kind": {
+            "const": "page_images",
+            "description": "Present when the source is an image file or a folder of page images."
+          },
+          "iiif": {
+            "$ref": "#/$defs/iiif_snapshot"
+          },
           "images": {
             "type": "array",
             "description": "The canonical page manifest: one entry per page, in page order. Its hash is sha256.",
-            "items": { "$ref": "#/$defs/page_image" }
+            "items": {
+              "$ref": "#/$defs/page_image"
+            }
           },
           "carrier": {
             "type": "object",
             "description": "The PDF PageLedger derived from the page images for the engines to render. Never the custody record.",
-            "required": ["sha256", "derived", "pages"],
+            "required": [
+              "sha256",
+              "derived",
+              "pages"
+            ],
             "properties": {
-              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-              "derived": { "const": true },
-              "pages": { "type": "array", "description": "The pages whose images the carrier holds; every other page is an empty page of the same size.", "items": { "type": "integer", "minimum": 1 } }
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "derived": {
+                "const": true
+              },
+              "pages": {
+                "type": "array",
+                "description": "The pages whose images the carrier holds; every other page is an empty page of the same size.",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "spread_split": {
+            "type": "object",
+            "required": [
+              "sha256",
+              "renderer",
+              "pages"
+            ],
+            "properties": {
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "renderer": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pages": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "output_page",
+                    "source_pdf_page",
+                    "half",
+                    "source_w_pt",
+                    "source_h_pt",
+                    "crop_box"
+                  ],
+                  "properties": {
+                    "output_page": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "source_pdf_page": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "half": {
+                      "enum": [
+                        "single",
+                        "left",
+                        "right"
+                      ]
+                    },
+                    "source_w_pt": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "source_h_pt": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    "crop_box": {
+                      "type": "object",
+                      "required": [
+                        "units",
+                        "x",
+                        "y",
+                        "width",
+                        "height"
+                      ],
+                      "properties": {
+                        "units": {
+                          "const": "pdf_points"
+                        },
+                        "x": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "y": {
+                          "type": "number"
+                        },
+                        "width": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "height": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
             },
             "additionalProperties": false
           }
@@ -96,13 +254,24 @@
     },
     "config": {
       "type": "object",
-      "required": ["path", "sha256", "source_paths"],
+      "required": [
+        "path",
+        "sha256",
+        "source_paths"
+      ],
       "properties": {
-        "path": { "type": "string", "description": "Relative path to config-snapshot.yml in the run directory." },
-        "sha256": { "type": "string" },
+        "path": {
+          "type": "string",
+          "description": "Relative path to config-snapshot.yml in the run directory."
+        },
+        "sha256": {
+          "type": "string"
+        },
         "source_paths": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -112,57 +281,152 @@
       "description": "Extractor adapters used in this run.",
       "items": {
         "type": "object",
-        "required": ["name", "adapter", "version", "deterministic", "input_types", "output_types", "capabilities"],
+        "required": [
+          "name",
+          "adapter",
+          "version",
+          "deterministic",
+          "input_types",
+          "output_types",
+          "capabilities"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "adapter": { "type": "string" },
-          "model": { "type": ["string", "null"] },
-          "version": { "type": "string" },
-          "prompt_hash": { "type": ["string", "null"] },
-          "deterministic": { "type": "boolean" },
-          "input_types": { "type": "array", "items": { "type": "string" } },
-          "output_types": { "type": "array", "items": { "type": "string" } },
-          "capabilities": { "type": "array", "items": { "type": "string" } },
+          "name": {
+            "type": "string"
+          },
+          "adapter": {
+            "type": "string"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          },
+          "prompt_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deterministic": {
+            "type": "boolean"
+          },
+          "input_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "output_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "options": {
             "type": "object",
             "description": "run.adapter_options the adapter was constructed with. Stored verbatim as durable evidence; must not contain credentials."
           },
           "reproducibility_profile": {
             "type": "object",
-            "required": ["profile_version", "pageledger", "adapter", "runtime", "materials", "profile_sha256"],
+            "required": [
+              "profile_version",
+              "pageledger",
+              "adapter",
+              "runtime",
+              "materials",
+              "profile_sha256"
+            ],
             "properties": {
-              "profile_version": { "type": "string", "const": "0.1" },
+              "profile_version": {
+                "type": "string",
+                "const": "0.1"
+              },
               "pageledger": {
                 "type": "object",
-                "required": ["version", "code_sha256"],
+                "required": [
+                  "version",
+                  "code_sha256"
+                ],
                 "properties": {
-                  "version": { "type": "string" },
-                  "code_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                  "version": {
+                    "type": "string"
+                  },
+                  "code_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
                 },
                 "additionalProperties": false
               },
               "adapter": {
                 "type": "object",
-                "required": ["module", "name", "version", "code_sha256"],
+                "required": [
+                  "module",
+                  "name",
+                  "version",
+                  "code_sha256"
+                ],
                 "properties": {
-                  "module": { "type": "string" },
-                  "name": { "type": "string" },
-                  "version": { "type": "string" },
-                  "code_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                  "module": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "string"
+                  },
+                  "code_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
                 },
                 "additionalProperties": false
               },
               "runtime": {
                 "type": "object",
-                "required": ["python_implementation", "python_version", "system", "release", "machine", "preferred_encoding", "filesystem_encoding"],
+                "required": [
+                  "python_implementation",
+                  "python_version",
+                  "system",
+                  "release",
+                  "machine",
+                  "preferred_encoding",
+                  "filesystem_encoding"
+                ],
                 "properties": {
-                  "python_implementation": { "type": "string" },
-                  "python_version": { "type": "string" },
-                  "system": { "type": "string" },
-                  "release": { "type": "string" },
-                  "machine": { "type": "string" },
-                  "preferred_encoding": { "type": "string" },
-                  "filesystem_encoding": { "type": "string" }
+                  "python_implementation": {
+                    "type": "string"
+                  },
+                  "python_version": {
+                    "type": "string"
+                  },
+                  "system": {
+                    "type": "string"
+                  },
+                  "release": {
+                    "type": "string"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "preferred_encoding": {
+                    "type": "string"
+                  },
+                  "filesystem_encoding": {
+                    "type": "string"
+                  }
                 },
                 "additionalProperties": false
               },
@@ -171,17 +435,40 @@
                 "uniqueItems": true,
                 "items": {
                   "type": "object",
-                  "required": ["kind", "name", "version", "sha256"],
+                  "required": [
+                    "kind",
+                    "name",
+                    "version",
+                    "sha256"
+                  ],
                   "properties": {
-                    "kind": { "type": "string", "enum": ["binary", "package", "model", "asset"] },
-                    "name": { "type": "string" },
-                    "version": { "type": "string" },
-                    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "binary",
+                        "package",
+                        "model",
+                        "asset"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
                   },
                   "additionalProperties": false
                 }
               },
-              "profile_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              "profile_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
             },
             "additionalProperties": false
           }
@@ -190,11 +477,18 @@
       }
     },
     "dataset_citation": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Optional user-provided source citation.",
       "properties": {
-        "label": { "type": "string" },
-        "text": { "type": "string" }
+        "label": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
       },
       "additionalProperties": false
     },
@@ -202,23 +496,55 @@
       "type": "object",
       "description": "Relative paths to all run artifacts.",
       "required": [
-        "config_snapshot", "route_map", "raw_dir", "normalized_dir",
-        "audit", "audit_md", "provenance", "quality", "cost",
-        "run_log", "rerun_manifest"
+        "config_snapshot",
+        "route_map",
+        "raw_dir",
+        "normalized_dir",
+        "audit",
+        "audit_md",
+        "provenance",
+        "quality",
+        "cost",
+        "run_log",
+        "rerun_manifest"
       ],
       "properties": {
-        "config_snapshot": { "type": "string" },
-        "route_map": { "type": "string" },
-        "raw_dir": { "type": "string" },
-        "normalized_dir": { "type": "string" },
-        "audit": { "type": "string" },
-        "audit_md": { "type": "string" },
-        "provenance": { "type": "string" },
-        "quality": { "type": "string" },
-        "cost": { "type": "string" },
-        "run_log": { "type": "string" },
-        "rerun_manifest": { "type": "string" },
-        "replay": { "type": "string" }
+        "config_snapshot": {
+          "type": "string"
+        },
+        "route_map": {
+          "type": "string"
+        },
+        "raw_dir": {
+          "type": "string"
+        },
+        "normalized_dir": {
+          "type": "string"
+        },
+        "audit": {
+          "type": "string"
+        },
+        "audit_md": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "quality": {
+          "type": "string"
+        },
+        "cost": {
+          "type": "string"
+        },
+        "run_log": {
+          "type": "string"
+        },
+        "rerun_manifest": {
+          "type": "string"
+        },
+        "replay": {
+          "type": "string"
+        }
       },
       "additionalProperties": false
     },
@@ -226,67 +552,135 @@
       "type": "object",
       "description": "Counts and cost summary for quick inspection.",
       "required": [
-        "pages_total", "pages_extracted", "pages_skipped",
-        "pages_quarantined", "records_normalized", "estimated_cost_usd",
+        "pages_total",
+        "pages_extracted",
+        "pages_skipped",
+        "pages_quarantined",
+        "records_normalized",
+        "estimated_cost_usd",
         "quality_warning_pages"
       ],
       "properties": {
-        "pages_total": { "type": "integer", "minimum": 0 },
-        "pages_extracted": { "type": "integer", "minimum": 0 },
-        "pages_failed": { "type": "integer", "minimum": 0 },
-        "pages_not_attempted": { "type": "integer", "minimum": 0 },
-        "pages_skipped": { "type": "integer", "minimum": 0 },
+        "pages_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pages_extracted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pages_failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pages_not_attempted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pages_skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
         "pages_routed_review": {
           "type": "integer",
           "minimum": 0,
           "description": "Pages whose route action was review, so extraction was deliberately deferred. Optional for compatibility with older schema-0.1 manifests; current writers always emit it."
         },
-        "pages_quarantined": { "type": "integer", "minimum": 0 },
-        "records_normalized": { "type": "integer", "minimum": 0 },
-        "estimated_cost_usd": { "type": "number" },
-        "quality_warning_pages": { "type": "integer", "minimum": 0, "description": "Number of pages with one or more quality warnings." }
+        "pages_quarantined": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "records_normalized": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_cost_usd": {
+          "type": "number"
+        },
+        "quality_warning_pages": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of pages with one or more quality warnings."
+        }
       },
       "additionalProperties": false
     },
     "alignment": {
       "type": "object",
       "description": "Present only after `pageledger align` re-aligned this run. Records that the run's normalized/grade artifacts were re-derived after the original run, and from which schema.",
-      "required": ["aligned_at", "schema_source", "schema_sha256", "pageledger_version"],
+      "required": [
+        "aligned_at",
+        "schema_source",
+        "schema_sha256",
+        "pageledger_version"
+      ],
       "properties": {
-        "aligned_at": { "type": "string", "description": "Re-alignment time in UTC ISO 8601 format." },
-        "schema_source": { "type": "string", "description": "'config_snapshot' or the path of the external schema file passed via --schema (snapshotted as align-schema-snapshot.yml)." },
-        "schema_sha256": { "type": "string" },
-        "pageledger_version": { "type": "string" }
+        "aligned_at": {
+          "type": "string",
+          "description": "Re-alignment time in UTC ISO 8601 format."
+        },
+        "schema_source": {
+          "type": "string",
+          "description": "'config_snapshot' or the path of the external schema file passed via --schema (snapshotted as align-schema-snapshot.yml)."
+        },
+        "schema_sha256": {
+          "type": "string"
+        },
+        "pageledger_version": {
+          "type": "string"
+        }
       },
       "additionalProperties": false
     },
     "skipped_inputs": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "description": "Hidden files (names starting with '.', such as .DS_Store and AppleDouble '._*' sidecars) found while expanding input directories and skipped. Present only when something was skipped."
     },
     "routing": {
       "type": "object",
       "description": "Present when the run executed a supplied route map.",
-      "required": ["source_path", "sha256", "source_run_id"],
+      "required": [
+        "source_path",
+        "sha256",
+        "source_run_id"
+      ],
       "properties": {
-        "source_path": { "type": "string" },
-        "sha256": { "type": "string" },
-        "source_run_id": { "type": "string" }
+        "source_path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "source_run_id": {
+          "type": "string"
+        }
       },
       "additionalProperties": false
     },
     "escalation": {
       "type": "object",
       "description": "Present when run.adapter_order selects adapters by rerun generation.",
-      "required": ["adapter_order", "step"],
+      "required": [
+        "adapter_order",
+        "step"
+      ],
       "properties": {
         "adapter_order": {
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
-        "step": { "type": "integer", "minimum": 0 }
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        }
       },
       "additionalProperties": false
     }
@@ -296,21 +690,53 @@
     "iiif_snapshot": {
       "type": "object",
       "description": "Present when the folder is a snapshot fetch-iiif wrote: its fetch record when the source was read. Context, not identity: the source sha256 does not cover it.",
-      "required": ["sha256", "requested_url", "status", "canvases"],
+      "required": [
+        "sha256",
+        "requested_url",
+        "status",
+        "canvases"
+      ],
       "properties": {
-        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of iiif-fetch.json when the source was read." },
-        "requested_url": { "type": "string", "minLength": 1 },
-        "status": { "enum": ["complete", "incomplete"] },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of iiif-fetch.json when the source was read."
+        },
+        "requested_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "complete",
+            "incomplete"
+          ]
+        },
         "canvases": {
           "type": "array",
           "description": "One entry per page, in page order: the canvas each image came from.",
           "items": {
             "type": "object",
-            "required": ["name", "canvas_index", "canvas_id"],
+            "required": [
+              "name",
+              "canvas_index",
+              "canvas_id"
+            ],
             "properties": {
-              "name": { "type": "string", "minLength": 1 },
-              "canvas_index": { "type": "integer", "minimum": 1 },
-              "canvas_id": { "type": ["string", "null"] }
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "canvas_index": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "canvas_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             },
             "additionalProperties": false
           }
@@ -320,13 +746,34 @@
     },
     "page_image": {
       "type": "object",
-      "required": ["name", "sha256", "bytes", "width", "height"],
+      "required": [
+        "name",
+        "sha256",
+        "bytes",
+        "width",
+        "height"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "bytes": { "type": "integer", "minimum": 1 },
-        "width": { "type": "integer", "minimum": 1 },
-        "height": { "type": "integer", "minimum": 1 }
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        }
       },
       "additionalProperties": false
     }

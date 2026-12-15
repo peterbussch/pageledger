@@ -203,20 +203,37 @@ def _write_view(root: Path, out: Path, job: dict, source: Path, written: dict, i
     rendered = 0
     pictures: dict[str, str] = {}
     recorded = job["source"]["images"] if job["source"].get("kind") == KIND else None
+    spread = job["source"].get("spread_split")
+    spread_data = None
+    if spread is not None and images != "none":
+        from .spread_split import read_verified
+
+        spread_data, _source_sha256 = read_verified(source, job["source"]["sha256"])
     with tempfile.TemporaryDirectory(prefix="pageledger-review-") as scratch:
         pdf = source
-        if recorded is None and images != "none" and source.suffix.lower() == ".pdf":
+        if (
+            recorded is None
+            and spread is None
+            and images != "none"
+            and source.suffix.lower() == ".pdf"
+        ):
             pdf = _verified_copy(source, job["source"]["sha256"], Path(scratch) / "source.pdf")
         for page in report["pages"]:
             if images == "none" or (images == "held" and not needs_person(page, report)):
                 continue
             name = f"images/{_row_id(page)}.jpg"
             (out / "images").mkdir(exist_ok=True)
-            drawn = (
-                render_own_image(source, recorded[page["page_number"] - 1], out / name)
-                if recorded is not None
-                else render_page_image(pdf, page["page_number"], out / name)
-            )
+            if spread is not None:
+                from .spread_split import render_jpeg
+
+                row = spread["pages"][page["page_number"] - 1]
+                jpeg = render_jpeg(spread_data or b"", row, max_side=1600, quality=80)
+                atomic_bytes(out / name, jpeg)
+                drawn = True
+            elif recorded is not None:
+                drawn = render_own_image(source, recorded[page["page_number"] - 1], out / name)
+            else:
+                drawn = render_page_image(pdf, page["page_number"], out / name)
             if not drawn:
                 (out / "images").rmdir()
                 break
@@ -516,6 +533,15 @@ class _View:
             facts.append(("Warnings", "<br>".join(warnings)))
         open_spans, marked = self._open_spans(page)
         figure = self._figure(page, source_link)
+        page_title = f"Page {number}"
+        source_page = page.get("source_page")
+        if source_page is not None:
+            half = (
+                "left half"
+                if source_page["half"] == "left"
+                else ("right half" if source_page["half"] == "right" else "whole page")
+            )
+            page_title = f"Page {number}: {half} of PDF page {source_page['number']}"
         if selected is None:
             reading = f"<p>No text is selected for this page ({_e(_state(page))}).</p>"
         else:
@@ -528,7 +554,7 @@ class _View:
         others = self._others(page, marked)
         parts = [
             f'<section class="page" id="{row_id}" aria-labelledby="{row_id}-title">',
-            f'<h2 id="{row_id}-title">Page {number}{text_html(_image_name(self.report, page))}</h2>',
+            f'<h2 id="{row_id}-title">{text_html(page_title + _image_name(self.report, page))}</h2>',
             '<p class="nav"><a href="#pages">Back to the page list</a></p>',
             "<dl>",
             *(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in facts),

@@ -816,6 +816,22 @@ def summary_lines(report: dict) -> list[str]:
         f"Source: {source}; {of} selected, {counts['processed_pages']} read.",
         "",
     ]
+    details = []
+    spread = report["source"].get("spread_split")
+    if spread is not None:
+        spread_pages = sum(row["half"] != "single" for row in spread["pages"]) // 2
+        order = "left page first" if spread["order"] == "ltr" else "right page first"
+        details.append(
+            f"Source: {counts['source_pdf_pages']} PDF pages read as {counts['source_pages']} "
+            f"pages: {spread_pages} two-page spreads cut at the middle, {order}."
+        )
+    for entry in report.get("selection_history", []):
+        ranges = _page_numbers([{"page_number": number} for number in entry["added"]])
+        details.append(
+            f"Pages added on {entry['at'].split('T', 1)[0]}: {ranges} "
+            f"({entry['before']['selected_pages']} pages before)."
+        )
+    lines[4:4] = details
     if held:
         groups = _grouped(held, lambda page: _group_keys(report, page))
         several = sum(len(items) for _, items in groups) > len(held)
@@ -1674,7 +1690,7 @@ def build_document_report(
         "next_action",
     )
     report = {field: copy.deepcopy(job[field]) for field in fields}
-    for optional in ("hold_policy", "limits_history", "relocations"):
+    for optional in ("hold_policy", "limits_history", "selection_history", "relocations"):
         if optional in job:
             report[optional] = copy.deepcopy(job[optional])
     if include_stage_accounting is None:
@@ -1760,6 +1776,10 @@ def build_document_report(
             _apply_correction(root, page)
         path, fragment = page_target(job["source"], page["page_number"])
         page["source_link"] = quoted_source + quote(path) + fragment
+        spread = job["source"].get("spread_split")
+        if spread is not None:
+            row = spread["pages"][page["page_number"] - 1]
+            page["source_page"] = {"number": row["source_pdf_page"], "half": row["half"]}
         pages.append(page)
     report["pages"] = pages
     report["counts"] = {
@@ -1771,6 +1791,8 @@ def build_document_report(
             page["disposition"] not in {"reviewed_text", "reviewed_blank"} for page in pages
         ),
     }
+    if "spread_split" in job["source"]:
+        report["counts"]["source_pdf_pages"] = job["source"]["spread_split"]["source_page_count"]
     if any("contested" in page for page in pages):
         report["counts"]["adjudicated_pages"] = sum(
             page["disposition"] == "adjudicated_text" for page in pages

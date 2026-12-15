@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import stat
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -115,6 +116,121 @@ def _page_id(number: int) -> str:
     return f"doc_0001_page_{number:04d}"
 
 
+def _new_page(job: dict, number: int) -> dict:
+    """Make the initial record for one selected source page."""
+    images = job["source"].get("images")
+    return {
+        "page_id": _page_id(number),
+        "page_number": number,
+        "source_sha256": job["source"]["sha256"],
+        **({"source_image_sha256": images[number - 1]["sha256"]} if images else {}),
+        "attempts": [],
+        "selected_attempt": None,
+        "disposition": "pending",
+        "review_reasons": [],
+        "review": None,
+        "review_history": [],
+        "next_action": job["policy"].get("start_stage", "local_text"),
+    }
+
+
+def _selection_anchor(job: dict, selected: list[int], stage_count: int) -> str:
+    """Digest the readings held when a job had this selection and these stages."""
+    stages = job["stages"][:stage_count]
+    ids = {stage["stage_id"] for stage in stages}
+    attempts = sorted(
+        (attempt["attempt_id"], attempt["outcome"], attempt["raw_sha256"])
+        for page in job["pages"]
+        for attempt in page["attempts"]
+        if attempt["attempt_id"].split(":", 1)[0] in ids
+    )
+    return digest(
+        {
+            "job_id": job["job_id"],
+            "source_sha256": job["source"]["sha256"],
+            "selected_pages": selected,
+            "stages": [
+                [stage["stage_id"], stage["stage"], stage["pages"], stage["config_sha256"]]
+                for stage in stages
+            ],
+            "attempts": [list(item) for item in attempts],
+        }
+    )
+
+
+_SELECTION_HASH = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _check_selection_history(job: dict) -> None:
+    """Check the append-only selection history against the current page and stage plan."""
+    if "selection_history" not in job:
+        return
+    history = job["selection_history"]
+    selected = job.get("selected_pages")
+    stages = job.get("stages")
+    if (
+        not isinstance(history, list)
+        or not history
+        or not isinstance(selected, list)
+        or not isinstance(stages, list)
+    ):
+        raise ValueError("Document job selection history is invalid")
+    added_all: set[int] = set()
+    previous_stage_count = 0
+    for index, entry in enumerate(history):
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"at", "added", "before", "previous_sha256"}
+            or not isinstance(entry["at"], str)
+            or not entry["at"]
+            or not isinstance(entry["added"], list)
+            or not isinstance(entry["before"], dict)
+            or set(entry["before"])
+            != {"selected_pages", "stages", "evidence_sha256", "document_sha256"}
+        ):
+            raise ValueError("Document job selection history is invalid")
+        added = entry["added"]
+        before = entry["before"]
+        if (
+            not added
+            or any(type(number) is not int or number < 1 for number in added)
+            or added != sorted(set(added))
+            or not set(added).issubset(selected)
+            or added_all.intersection(added)
+            or type(before["selected_pages"]) is not int
+            or before["selected_pages"] < 1
+            or type(before["stages"]) is not int
+            or before["stages"] < previous_stage_count
+            or before["stages"] > len(stages)
+            or not isinstance(before["evidence_sha256"], str)
+            or _SELECTION_HASH.fullmatch(before["evidence_sha256"]) is None
+            or not isinstance(before["document_sha256"], str)
+            or _SELECTION_HASH.fullmatch(before["document_sha256"]) is None
+            or entry["previous_sha256"] != (digest(history[index - 1]) if index else None)
+            or (
+                entry["previous_sha256"] is not None
+                and (
+                    not isinstance(entry["previous_sha256"], str)
+                    or _SELECTION_HASH.fullmatch(entry["previous_sha256"]) is None
+                )
+            )
+        ):
+            raise ValueError("Document job selection history is invalid")
+        added_all.update(added)
+        previous_stage_count = before["stages"]
+    for index, entry in enumerate(history):
+        before_i = sorted(
+            set(selected) - {number for later in history[index:] for number in later["added"]}
+        )
+        if len(before_i) != entry["before"]["selected_pages"]:
+            raise ValueError("Document job selection history is invalid")
+        if any(
+            not set(stage["pages"]).issubset(before_i)
+            for stage in stages[: entry["before"]["stages"]]
+        ):
+            raise ValueError("Document job attempt plan changed")
+
+
 def _save(job: dict, root: Path) -> None:
     pages = [
         {
@@ -147,10 +263,40 @@ def _publish(job: dict, root: Path, *, check_source: bool = True) -> dict:
 
 def _check_source(job: dict) -> Path:
     """Return where the recorded source bytes are now; job.json keeps the recorded path."""
+    cache = None
+    if "spread_split" in job["source"]:
+        cache = current_session_cache()
+        recorded = Path(job["source"]["path"]).expanduser()
+        if cache is not None:
+            try:
+                data, source_sha = cache.source_bytes(recorded, job["source"]["sha256"])
+                from .spread_split import verify_page_sizes
+
+                verify_page_sizes(
+                    data,
+                    job["source"]["spread_split"],
+                    source_sha256=source_sha,
+                    cache=cache,
+                )
+                return recorded
+            except (OSError, ValueError):
+                pass
     try:
-        return resolve_source(
+        located = resolve_source(
             job["source"]["path"], job["source"]["sha256"], job["source"].get("kind")
         )
+        if cache is not None:
+            data, source_sha = cache.source_bytes(located, job["source"]["sha256"])
+            if "spread_split" in job["source"]:
+                from .spread_split import verify_page_sizes
+
+                verify_page_sizes(
+                    data,
+                    job["source"]["spread_split"],
+                    source_sha256=source_sha,
+                    cache=cache,
+                )
+        return located
     except SourceUnavailable as exc:
         raise ValueError("Document job source changed or is missing" + _changes(job)) from exc
 
@@ -281,6 +427,22 @@ def _load(root: Path) -> dict:
         expected_policy["limits"], job.get("limits_history", [])
     ):
         raise ValueError("Document processing policy changed")
+    spread = job["source"].get("spread_split")
+    spread_settings = job["policy"].get("spread_split")
+    invalid_spread_container = (
+        job["source"].get("page_count") is None
+        and job.get("status") == "halted"
+        and str(job.get("halt_reason", "")).startswith("source_container_invalid:")
+    )
+    if (spread is None) != (spread_settings is None) and not invalid_spread_container:
+        raise ValueError("Document job page inventory changed")
+    if spread is not None:
+        from .spread_split import check_record
+
+        if not check_record(spread, spread_settings) or job["source"].get("page_count") != len(
+            spread["pages"]
+        ):
+            raise ValueError("Document job page inventory changed")
     selected = job.get("selected_pages")
     count = job["source"]["page_count"]
     images = job["source"].get("images")
@@ -298,6 +460,7 @@ def _load(root: Path) -> dict:
         )
     ):
         raise ValueError("Document job page inventory changed")
+    _check_selection_history(job)
     identifiers = set()
     from .processing_policy import validate_review
 
@@ -622,6 +785,12 @@ def _process(
         require_pdf_support()
     images = read_image_source(source) if kind == KIND else None
     policy = processing_config(config.data, pdf=kind != TEXT)
+    spread_settings = policy.get("spread_split")
+    if spread_settings is not None:
+        if kind != PDF:
+            raise ValueError(f"processing.spread_split cuts the pages of a PDF; {source} is {kind}")
+        if shutil.which("pdfinfo") is None or shutil.which("pdftoppm") is None:
+            raise ValueError("processing.spread_split needs Poppler (pdfinfo and pdftoppm)")
     job_config = copy.deepcopy(config.data)
     processing_settings = job_config.get("processing")
     if (
@@ -648,23 +817,54 @@ def _process(
                 )
                 # alto's {stem} names files after page images, which only they have,
                 # and its {page} must not pair page images with another page's file.
-                if getattr(adapter, "uses_stem", None) == (images is None):
+                if spread_settings is not None and getattr(adapter, "uses_stem", None) is True:
+                    adapter.preflight([source])
+                elif spread_settings is None and getattr(adapter, "uses_stem", None) == (
+                    images is None
+                ):
                     adapter.preflight([source])
             except ValueError as exc:
                 raise ValueError(f"processing.{name}: {exc}") from exc
     if policy.get("tiling"):
         _check_tiling_adapters(policy["tiling"], adapters)
+    if spread_settings is not None:
+        for name, adapter in adapters.items():
+            input_types = getattr(adapter, "input_types", ())
+            if "image" in input_types and "pdf" not in input_types:
+                raise ValueError(
+                    f"processing.{name}: the {getattr(adapter, 'name', name)} adapter reads "
+                    "image files, and the pages of a spread job are not files; use an adapter "
+                    "that reads PDFs"
+                )
     # A missing or unreadable word list fails here, before the job exists.
     lexicon = load_lexicon(policy["lexicon"]).identity if policy.get("lexicon") else None
-    source_sha = images.sha256 if images else file_digest(source)
+    spread_data = None
+    spread_record = None
+    if spread_settings is not None:
+        from .spread_split import MAX_SOURCE_BYTES, make_record, page_sizes, read_verified
+
+        source_bytes_count = source.stat().st_size
+        if source_bytes_count > MAX_SOURCE_BYTES:
+            gib = source_bytes_count / 1024**3
+            raise ValueError(
+                f"{source} is {gib:.2f} GiB; a spread job reads its source into memory and "
+                "takes at most 2 GiB"
+            )
+        cache = current_session_cache()
+        spread_data, source_sha = (
+            cache.source_bytes(source, None) if cache is not None else read_verified(source, None)
+        )
+    else:
+        source_sha = images.sha256 if images else file_digest(source)
     container_error = None
     container_action = "Obtain a valid source container and start a new job."
     try:
-        count, annotations = (
+        pdf_count, annotations = (
             (len(images.pages), {"status": "none", "count": 0})
             if images
-            else inspect_source(source)
+            else inspect_source(source, data=spread_data)
         )
+        count = pdf_count
     except PageLedgerDiagnostic as exc:
         count, annotations = None, {"status": "unknown", "count": None}
         container_error = f"source_container_invalid:{exc.code}"
@@ -672,6 +872,18 @@ def _process(
     except Exception as exc:
         count, annotations = None, {"status": "unknown", "count": None}
         container_error = f"source_container_invalid:{type(exc).__name__}"
+    if spread_settings is not None and count is not None:
+        page_count = count
+        if cache is not None:
+            sizes = cache.spread_page_sizes(
+                source_sha,
+                page_count,
+                lambda: page_sizes(spread_data or b"", page_count),
+            )
+        else:
+            sizes = page_sizes(spread_data or b"", page_count)
+        spread_record = make_record(sizes, spread_settings)
+        count = len(spread_record["pages"])
     if pages is not None and count is not None:
         _check_pages_within(pages, count)
     selected = (
@@ -712,6 +924,7 @@ def _process(
             "annotations": annotations,
             **({"kind": KIND, "images": images.manifest()} if images else {}),
             **({"iiif": images.fetch} if images and images.fetch else {}),
+            **({"spread_split": spread_record} if spread_record is not None else {}),
         },
         "config": job_config,
         "config_sha256": digest(job_config),
@@ -735,22 +948,7 @@ def _process(
             "removed": False,
         },
     }
-    job["pages"] = [
-        dict(
-            page_id=_page_id(n),
-            page_number=n,
-            source_sha256=source_sha,
-            **({"source_image_sha256": images.page(n).sha256} if images else {}),
-            attempts=[],
-            selected_attempt=None,
-            disposition="pending",
-            review_reasons=[],
-            review=None,
-            review_history=[],
-            next_action=policy.get("start_stage", "local_text"),
-        )
-        for n in selected
-    ]
+    job["pages"] = [_new_page(job, number) for number in selected]
     if review_path is not None:
         # A review file that does not fit the job is refused before the job's folder exists.
         _review_decisions(job, _read_review_file(review_path))
@@ -1059,6 +1257,18 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             or set(checkpoint.records) != {_page_id(n) for n in stage["pages"]}
         ):
             raise ValueError("Child run source/page identity disagrees with document job")
+        spread = job["source"].get("spread_split")
+        if spread is not None:
+            spread_input = sources[0].get("spread_split")
+            expected_rows = [spread["pages"][number - 1] for number in stage["pages"]]
+            if (
+                not isinstance(spread_input, dict)
+                or spread_input.get("sha256") != spread["sha256"]
+                or spread_input.get("pages") != expected_rows
+            ):
+                raise ValueError("Child run spread map disagrees with document job")
+        elif "spread_split" in sources[0]:
+            raise ValueError("Child run has an unexpected spread map")
         if (child / "manifest.json").exists():
             with _use_file_hashes(verified_hashes), _use_image_metadata(verified_image_metadata):
                 verification = verify_run(child, check_external_sources=False)
@@ -1241,6 +1451,18 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         "paid_cost_known": all(c is not None for c in paid_costs),
         "paid_tokens_known": all(t is not None for t in paid_tokens),
     }
+    for entry in job.get("selection_history", []):
+        index = job["selection_history"].index(entry)
+        before = sorted(
+            set(job["selected_pages"])
+            - {number for later in job["selection_history"][index:] for number in later["added"]}
+        )
+        stage_count = entry["before"]["stages"]
+        if _selection_anchor(job, before, stage_count) != entry["before"]["evidence_sha256"]:
+            raise ValueError(
+                f"Pages were added to this job on {entry['at']}, after {stage_count} stages. "
+                "The readings it held then have changed."
+            )
 
 
 def _budget_reason(job: dict, stage: str, count: int, requests: int | None = None) -> str | None:
@@ -1369,10 +1591,20 @@ def _effective_limits(limits: dict, history: list) -> dict:
     return effective
 
 
-def _raise_limits(job: dict, raised: dict[str, int | float], *, retrying: bool = False) -> None:
+def _raise_limits(
+    job: dict,
+    raised: dict[str, int | float],
+    *,
+    retrying: bool = False,
+    reopening: bool = False,
+) -> None:
     """Record higher limits. A paused job goes on; with ``retrying``, a job that
     `resume --retry-failed` is about to read pages of keeps its standing."""
-    if job["status"] != "paused_budget" and not retrying:
+    if (
+        job["status"] != "paused_budget"
+        and not retrying
+        and not (reopening and job["status"] == "completed")
+    ):
         raise ValueError(
             "Limits can be raised only on a job paused by a budget limit, or together "
             "with --retry-failed when a page is eligible to retry"
@@ -1398,6 +1630,58 @@ def _raise_limits(job: dict, raised: dict[str, int | float], *, retrying: bool =
         job.update(
             status="processing", halt_reason=None, next_action="Process selected source pages."
         )
+
+
+def _plan_added_pages(job: dict, expression: str) -> tuple[list[int], list[int]]:
+    """Parse an expansion and refuse every condition that would leave it unread."""
+    count = job["source"].get("page_count")
+    if count is None:
+        raise ValueError("This job's source could not be read, so it has no pages to add.")
+    _check_pages_within(expression, count)
+    requested = runner._parse_pages_expression(expression, count, option="--add-pages")
+    selected = set(job["selected_pages"])
+    added = sorted(set(requested) - selected)
+    already = sorted(set(requested) & selected)
+    if not added:
+        return added, already
+    if job["status"] == "processing":
+        raise ValueError(
+            "This job did not finish. Run pageledger resume JOB_DIR first, then add pages."
+        )
+    if job["status"] in {"halted", "failed"}:
+        raise ValueError(
+            f"This job stopped ({job.get('halt_reason')}). Settle that first "
+            "(pageledger resume, or --retry-failed), then add pages."
+        )
+    if job["status"] not in {"completed", "paused_budget"}:
+        raise ValueError(f"Cannot add pages to a job in state {job['status']}.")
+    _refuse_changed_package(job)
+    return added, already
+
+
+def _add_pages(job: dict, root: Path, added: list[int]) -> None:
+    """Record an append-only selection expansion in one job.json write."""
+    history = list(job.get("selection_history", []))
+    before = list(job["selected_pages"])
+    entry = {
+        "at": runner._utc_now(),
+        "added": added,
+        "before": {
+            "selected_pages": len(before),
+            "stages": len(job["stages"]),
+            "evidence_sha256": _selection_anchor(job, before, len(job["stages"])),
+            "document_sha256": file_digest(root / "document.json"),
+        },
+        "previous_sha256": digest(history[-1]) if history else None,
+    }
+    job["selected_pages"] = sorted([*before, *added])
+    records = {page["page_number"]: page for page in job["pages"]}
+    records.update({number: _new_page(job, number) for number in added})
+    job["pages"] = [records[number] for number in job["selected_pages"]]
+    job["selection_history"] = [*history, entry]
+    job.update(status="processing", halt_reason=None, next_action="Process selected source pages.")
+    _refresh(job, root)
+    _save(job, root)
 
 
 def _plan_stage(
@@ -1448,6 +1732,8 @@ def _plan_stage(
             raise ValueError("A tiled stage reads one page")
         options["tiles"] = tiles
     config = {k: v for k, v in job["config"].items() if k != "processing"}
+    if job["policy"].get("spread_split") is not None:
+        config["processing"] = {"spread_split": job["policy"]["spread_split"]}
     config["taxonomy"] = {
         "page_types": {"prose": {"default_action": "transcribe_text", "prompt": profile["prompt"]}}
     }
@@ -1721,7 +2007,9 @@ def _retry_local(job: dict, root: Path, stage: dict, adapter_path: Path | None) 
     return _execute(job, root, retry, adapter_path)
 
 
-def _launch(root: Path, source: Path, stage: dict, adapter_path: Path | None) -> Exception | None:
+def _launch(
+    job: dict, root: Path, source: Path, stage: dict, adapter_path: Path | None
+) -> Exception | None:
     """Run one planned child. Called from worker threads, so it reads the stage and never the job."""
     child = _safe(root, stage["run_path"])
     try:
@@ -1736,6 +2024,8 @@ def _launch(root: Path, source: Path, stage: dict, adapter_path: Path | None) ->
                 pages=",".join(map(str, stage["pages"])),
                 adapter_path=adapter_path,
                 resumable=True,
+                _spread_split=job["source"].get("spread_split"),
+                _spread_source_sha256=job["source"]["sha256"],
             )
     except (RuntimeError, ValueError, OSError) as exc:
         return exc
@@ -1842,7 +2132,7 @@ def _run_concurrently(
                 _save(job, root)
             _starting(job, stage)
             ctx = copy_context()
-            running[pool.submit(ctx.run, _launch, root, source, stage, adapter_path)] = stage
+            running[pool.submit(ctx.run, _launch, job, root, source, stage, adapter_path)] = stage
             return True
 
         while len(running) < concurrent and start():
@@ -1878,7 +2168,7 @@ def _execute_stages(
                 stage["status"] = "running"
                 _save(job, root)
             _starting(job, stage)
-            error = _launch(root, source, stage, adapter_path)
+            error = _launch(job, root, source, stage, adapter_path)
             stage["status"] = "halted" if error else "completed"
             done.append((stage, error))
             if error:
@@ -2355,6 +2645,7 @@ def resume_job(
     adapter_path: Path | None = None,
     raise_limits: dict[str, int | float] | None = None,
     retry_failed: bool = False,
+    add_pages: str | None = None,
     progress: Progress | None = None,
     trust_endpoints: Iterable[str] = (),
 ) -> dict:
@@ -2362,7 +2653,14 @@ def resume_job(
     token = _progress.set(progress)
     try:
         with session_cache():
-            return _resume_job(job_dir, adapter_path, raise_limits, retry_failed, trust_endpoints)
+            return _resume_job(
+                job_dir,
+                adapter_path,
+                raise_limits,
+                retry_failed,
+                add_pages,
+                trust_endpoints,
+            )
     finally:
         _progress.reset(token)
 
@@ -2372,6 +2670,7 @@ def _resume_job(
     adapter_path: Path | None,
     raise_limits: dict[str, int | float] | None,
     retry_failed: bool,
+    add_pages: str | None = None,
     trust_endpoints: Iterable[str] = (),
 ) -> dict:
     root = job_dir.expanduser().resolve()
@@ -2392,6 +2691,16 @@ def _resume_job(
         )
         # Refuse changes in any retained attempt before starting a pending one.
         _refresh(job, root)
+        added: list[int] = []
+        already: list[int] = []
+        if add_pages is not None:
+            if retry_failed:
+                raise ValueError("--add-pages cannot be combined with --retry-failed")
+            added, already = _plan_added_pages(job, add_pages)
+            if added and ("retry_failed" in job or _owed_retries(job, root)):
+                raise ValueError(
+                    "This job has a failed-page retry still owed. Resume it first, then add pages."
+                )
         owed = "retry_failed" in job
         refusal = _retry_request_refusal(job) if retry_failed and not owed else None
         allowed = set(job["retry_failed"]["attempts"]) if owed else None
@@ -2406,15 +2715,27 @@ def _resume_job(
                 "attempts": [attempt_id for _, attempt_id in eligible_items],
             }
         if raise_limits:
-            _raise_limits(job, raise_limits, retrying=request is not None)
+            _raise_limits(
+                job,
+                raise_limits,
+                retrying=request is not None,
+                reopening=bool(added),
+            )
         if request is not None:
             # Kept in job.json from before the first call until it is settled, so an
             # interruption or a budget pause loses neither the request nor the halt.
             job["retry_failed"] = request
             job.update(status="processing", halt_reason=None)
-        result = _resume(job, root, adapter_path)
+        if added:
+            _add_pages(job, root, added)
+            result = _continue(job, root, adapter_path)
+        else:
+            result = _resume(job, root, adapter_path)
         if retry_failed:
             result["retry_failed"] = _retry_report(job, known, eligible, refusal)
+        if add_pages is not None:
+            result["added_pages"] = added
+            result["already_selected"] = already
         return result
 
 
@@ -2822,6 +3143,13 @@ def _verify_job(job_dir: Path) -> dict:
             # Only a passing result has it: a job that fails may be rebuilt part-way.
             "page_coverage": _page_coverage(job),
         }
+        if job.get("selection_history"):
+            history = job["selection_history"]
+            result["selection"] = {
+                "initial_pages": history[0]["before"]["selected_pages"],
+                "added_pages": sum(len(entry["added"]) for entry in history),
+                "expansions": len(history),
+            }
         if job["status"] in ("halted", "failed"):
             # An intact record of a job that stopped is still a pass; say that it stopped.
             result["job_status"] = job["status"]

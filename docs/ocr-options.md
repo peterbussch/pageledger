@@ -122,8 +122,15 @@ Russian orthography), see [multilingual OCR](multilingual-ocr.md).
 ## Two-page spreads
 
 Some scanned books put two facing pages in one PDF page. OCR sees the whole
-spread as one page, which can scramble reading order and tables. Split the
-spread before extraction:
+spread as one page, which can scramble reading order and tables. For a document
+job, PageLedger can cut these pages in memory from the verified archival PDF
+with `processing.spread_split`; it records both halves against the original PDF
+page and leaves no split file behind. The native option is limited to 2 GiB PDFs
+and does not split a PDF's text layer per half. See
+[Read two-page spreads as pages](processing-spec.md#read-two-page-spreads-as-pages).
+
+For `pageledger run`, or when working with a separate image collection, split
+the spread before extraction:
 
 ```bash
 bash examples/split_spreads.sh scans/book.pdf work/book-halves 300

@@ -92,6 +92,9 @@ class SessionCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._file_sha256: dict[tuple[str, _FileSig], str] = {}
+        self._source_bytes: dict[tuple[str, _FileSig], tuple[bytes, str]] = {}
+        self._source_lock = threading.Lock()
+        self._spread_sizes: dict[tuple[str, int], list[tuple[float, float]]] = {}
         self._image_sources: dict[tuple[str, Any], Any] = {}
         self._page_counts: dict[tuple[str, _FileSig, str | None], int] = {}
         self._package_sha256: tuple[_DirSig, str] | None = None
@@ -106,6 +109,8 @@ class SessionCache:
         with self._lock:
             readers = list(self._pdf_readers.values())
             self._pdf_readers.clear()
+            self._source_bytes.clear()
+            self._spread_sizes.clear()
         for handle, _reader in readers:
             try:
                 handle.close()
@@ -150,6 +155,46 @@ class SessionCache:
             with self._lock:
                 self._file_sha256[(resolved, sig)] = digest
         return digest
+
+    def source_bytes(self, path: Path, sha256: str | None) -> tuple[bytes, str]:
+        """Read and verify a large spread source once for this process or resume call."""
+        from .spread_split import read_verified
+
+        resolved = str(path.resolve())
+        with self._source_lock:
+            signature = _file_sig(path)
+            if signature is None:
+                raise OSError(f"Source is missing: {path}")
+            key = (resolved, signature)
+            with self._lock:
+                cached = self._source_bytes.get(key)
+            if cached is not None:
+                data, digest = cached
+                if sha256 is not None and digest != sha256:
+                    raise ValueError("Document job source changed or is missing")
+                return data, digest
+            data, digest = read_verified(path, sha256)
+            after = _file_sig(path)
+            if after != signature:
+                raise ValueError("Document job source changed or is missing")
+            with self._lock:
+                self._source_bytes[key] = (data, digest)
+                self._file_sha256[key] = digest
+            return data, digest
+
+    def spread_page_sizes(
+        self, sha256: str, page_count: int, compute: Callable[[], list[tuple[float, float]]]
+    ) -> list[tuple[float, float]]:
+        """Cache Poppler's page geometry for one verified source during this session."""
+        key = (sha256, page_count)
+        with self._lock:
+            cached = self._spread_sizes.get(key)
+        if cached is not None:
+            return cached
+        value = compute()
+        with self._lock:
+            self._spread_sizes[key] = value
+        return value
 
     def image_source(self, path: Path, reader: Callable[[Path], T]) -> T:
         resolved = str(path.resolve())

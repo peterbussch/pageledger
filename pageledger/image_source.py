@@ -16,6 +16,7 @@ never the record of custody; the images are.
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import re
@@ -79,6 +80,7 @@ class ImagePage:
     ppi: tuple[float, float]
     ppi_basis: str
     rotation: int
+    data: builtins.bytes | None = None
 
     def entry(self) -> dict[str, Any]:
         """The page's line in the canonical manifest."""
@@ -697,8 +699,11 @@ def _number(value: float) -> bytes:
 
 def _image_objects(page: ImagePage) -> list[tuple[dict[bytes, bytes], bytes | bytearray]]:
     """The page image as PDF image dictionaries and streams; a soft mask comes second."""
-    with page.path.open("rb") as handle:
-        data = handle.read(page.bytes + 1)
+    if page.data is not None:
+        data = page.data
+    else:
+        with page.path.open("rb") as handle:
+            data = handle.read(page.bytes + 1)
     if hashlib.sha256(data).hexdigest() != page.sha256:
         raise ValueError(f"Page image changed since it was hashed: {page.path}")
     size = {b"/Width": str(page.width).encode(), b"/Height": str(page.height).encode()}
@@ -921,6 +926,10 @@ def read_sha256(entry: dict[str, Any], page_number: int) -> str:
 
 def page_target(source: dict[str, Any], page_number: int) -> tuple[str, str]:
     """How a source link reaches one page: a path to add (the page's image) and a fragment."""
+    spread = source.get("spread_split")
+    if isinstance(spread, dict):
+        row = spread["pages"][page_number - 1]
+        return "", f"#page={row['source_pdf_page']}"
     images = source.get("images") if source.get("kind") == KIND else None
     if not images:
         return "", f"#page={page_number}"

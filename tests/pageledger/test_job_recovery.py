@@ -209,11 +209,11 @@ def test_an_empty_review_of_an_interrupted_job_lets_it_continue(tmp_path, monkey
     real = processing._launch
     calls = []
 
-    def launch(root, source, stage, adapter_path):
+    def launch(job, root, source, stage, adapter_path):
         calls.append(stage["stage_id"])
         if stage["stage_id"] == "local_ocr-0002":
             raise KeyboardInterrupt
-        return real(root, source, stage, adapter_path)
+        return real(job, root, source, stage, adapter_path)
 
     monkeypatch.setattr(processing, "_launch", launch)
     with pytest.raises(KeyboardInterrupt):

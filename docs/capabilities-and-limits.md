@@ -310,7 +310,10 @@ the commands.
   under confidence 60, against a threshold of 25%), and two-page spreads
   photographed with a phone, read at confidence 0.85 to 0.94 with line ends
   cut and, on one page, the two pages' lines interleaved. A `second_ocr` stage
-  has such a reading checked by a second engine. Spreads are not detected.
+  has such a reading checked by a second engine. PageLedger does not detect
+  spreads automatically. A document job can split them when
+  `processing.spread_split` is configured; the midline rule can be wrong for a
+  fold-out, so use `keep_whole` for pages that must stay intact.
 - When a scan's earlier OCR layer carries a warning of its own (for example words run
   together or split apart, or labels without values), a job written by 0.9 holds
   the page until a second clean reading agrees with the selected one, even when

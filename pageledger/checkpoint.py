@@ -99,6 +99,65 @@ def _valid_images(source: dict[str, Any]) -> bool:
         return False
 
 
+def _valid_spread_split(source: dict[str, Any]) -> bool:
+    """A spread input carries only the map rows named by this stage."""
+    value, carrier = source.get("spread_split"), source.get("carrier")
+    if not isinstance(value, dict) or set(value) != {"sha256", "renderer", "pages"}:
+        return False
+    pages = value.get("pages")
+    if (
+        not isinstance(value.get("sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["sha256"]) is None
+        or not isinstance(value.get("renderer"), str)
+        or not value["renderer"]
+        or not isinstance(pages, list)
+    ):
+        return False
+    numbers = []
+    for row in pages:
+        if (
+            not isinstance(row, dict)
+            or set(row)
+            != {
+                "output_page",
+                "source_pdf_page",
+                "half",
+                "source_w_pt",
+                "source_h_pt",
+                "crop_box",
+            }
+            or type(row.get("output_page")) is not int
+            or type(row.get("source_pdf_page")) is not int
+            or row.get("half") not in {"single", "left", "right"}
+            or type(row.get("source_w_pt")) not in {int, float}
+            or type(row.get("source_h_pt")) not in {int, float}
+        ):
+            return False
+        box = row.get("crop_box")
+        if (
+            not isinstance(box, dict)
+            or set(box) != {"units", "x", "y", "width", "height"}
+            or box.get("units") != "pdf_points"
+            or any(type(box.get(key)) not in {int, float} for key in ("x", "y", "width", "height"))
+        ):
+            return False
+        numbers.append(row["output_page"])
+    if not numbers or numbers != sorted(set(numbers)) or numbers[-1] > source["page_count"]:
+        return False
+    if carrier is not None:
+        if (
+            not isinstance(carrier, dict)
+            or set(carrier) != {"sha256", "derived", "pages"}
+            or not isinstance(carrier.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", carrier["sha256"]) is None
+            or carrier.get("derived") is not True
+            or not isinstance(carrier.get("pages"), list)
+            or any(type(number) is not int or number not in numbers for number in carrier["pages"])
+        ):
+            return False
+    return True
+
+
 def _sync_directory(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY)
     try:
@@ -345,6 +404,8 @@ class Checkpoint:
                 raise ValueError("Invalid recovery source inventory")
             if "kind" in source and not _valid_images(source):
                 raise ValueError("Invalid recovery page image inventory")
+            if "spread_split" in source and not _valid_spread_split(source):
+                raise ValueError("Invalid recovery spread inventory")
             if source["path"] in source_paths:
                 raise ValueError("Duplicate recovery source identity")
             source_paths.add(source["path"])
@@ -376,6 +437,11 @@ class Checkpoint:
             )
             if numbers != planned_numbers:
                 raise ValueError("Recovery plan has missing or unexpected source pages")
+            spread_input = source.get("spread_split")
+            if spread_input is not None and [
+                row["output_page"] for row in spread_input["pages"]
+            ] != sorted(numbers):
+                raise ValueError("Recovery plan has missing or unexpected spread pages")
         pages_dir = self.root / ".checkpoint" / "pages"
         if pages_dir.is_symlink() or pages_dir.parent.is_symlink() or not pages_dir.is_dir():
             raise ValueError("Missing or unsafe recovery inventory")

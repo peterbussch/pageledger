@@ -251,6 +251,12 @@ belong to collection-management workflows outside the current package. Jobs
 accept caller-supplied article and custody links, but those links do not verify
 preservation or authorize source removal. PageLedger never retires source files.
 
+`verify` for a spread job checks its recorded map, source bytes when present,
+child inputs and retained evidence. It does not re-render each cut image. A
+future verification mode could compare those crops again using the recorded
+Poppler build; the 0.10 review view already renders the recorded boxes from the
+archival PDF for a person to inspect.
+
 PDF inspection counts annotations without ingesting their content. Annotation
 extraction, article synthesis, and cross-document interpretation remain external
 integrations or future work. Whole-job portable bundles, region-level routing,

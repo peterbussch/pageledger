@@ -384,6 +384,8 @@ def verify_run(
     for entry in manifest_inputs:
         if isinstance(entry, dict) and "kind" in entry:
             _check_image_input(entry, errors)
+        if isinstance(entry, dict):
+            _check_spread_input(entry, errors)
     summary = manifest.get("summary")
     if not isinstance(summary, dict):
         summary = {}
@@ -699,6 +701,13 @@ def verify_run(
             expected_source_hash = (
                 route_page.get("source_sha256") if route_page is not None else None
             )
+            route_input = route_page.get("input") if route_page is not None else None
+            if (
+                isinstance(route_input, dict)
+                and isinstance(route_input.get("spread_split"), dict)
+                and isinstance(route_input.get("carrier"), dict)
+            ):
+                expected_source_hash = route_input["carrier"].get("sha256")
             if isinstance(expected_source_hash, str) and source["sha256"] != expected_source_hash:
                 _add(
                     errors,
@@ -715,6 +724,7 @@ def verify_run(
                     "provenance.jsonl",
                 )
                 _check_page_image(page_id, source, route_page.get("input"), errors)
+                _check_page_spread(page_id, source, route_page.get("input"), errors)
         evidence = entry.get("input_evidence")
         if evidence is not None:
             from .image_evidence import validate_input_evidence
@@ -2493,12 +2503,127 @@ def _check_page_image(
         )
 
 
+def _check_spread_input(entry: dict[str, Any], errors: list[dict[str, Any]]) -> None:
+    """Check the stage's cut rows and carrier refer only to its routed pages."""
+    split = entry.get("spread_split")
+    if split is None:
+        return
+    pages = split.get("pages") if isinstance(split, dict) else None
+    numbers: list[int] = []
+    all_numbers_are_ints = isinstance(pages, list)
+    if isinstance(pages, list):
+        for row in pages:
+            number = row.get("output_page") if isinstance(row, dict) else None
+            if type(number) is not int:
+                all_numbers_are_ints = False
+            else:
+                numbers.append(number)
+    valid = (
+        isinstance(split, dict)
+        and set(split) == {"sha256", "renderer", "pages"}
+        and _is_sha256(split.get("sha256"))
+        and isinstance(split.get("renderer"), str)
+        and bool(split["renderer"])
+        and isinstance(pages, list)
+        and all_numbers_are_ints
+        and len(numbers) == len(pages)
+        and numbers == sorted(set(numbers))
+        and all(
+            isinstance(row, dict)
+            and type(row.get("output_page")) is int
+            and type(entry.get("page_count")) is int
+            and 1 <= row["output_page"] <= entry["page_count"]
+            and type(row.get("source_pdf_page")) is int
+            and row["source_pdf_page"] >= 1
+            and row.get("half") in {"single", "left", "right"}
+            and isinstance(row.get("crop_box"), dict)
+            for row in pages
+        )
+    )
+    carrier = entry.get("carrier")
+    if valid and carrier is not None:
+        valid = (
+            isinstance(carrier, dict)
+            and _is_sha256(carrier.get("sha256"))
+            and carrier.get("derived") is True
+            and isinstance(carrier.get("pages"), list)
+            and all(type(number) is int and number in numbers for number in carrier["pages"])
+        )
+    if not valid:
+        _add(
+            errors,
+            "source_identity_mismatch",
+            f"Manifest spread map does not match its input identity: {entry.get('path')}",
+            source=entry.get("path"),
+        )
+
+
+def _check_page_spread(
+    page_id: str, source: dict[str, Any], manifest_input: Any, errors: list[dict[str, Any]]
+) -> None:
+    """Bind a provenance cut to the matching row in the stage input."""
+    if not isinstance(manifest_input, dict) or not isinstance(
+        manifest_input.get("spread_split"), dict
+    ):
+        return
+    split = manifest_input["spread_split"]
+    rows = split.get("pages")
+    number = source.get("page_number")
+    row = (
+        next(
+            (item for item in rows if isinstance(item, dict) and item.get("output_page") == number),
+            None,
+        )
+        if isinstance(rows, list)
+        else None
+    )
+    actual = source.get("spread")
+    expected = (
+        {
+            "source_pdf_page": row.get("source_pdf_page"),
+            "half": row.get("half"),
+            "crop_box": row.get("crop_box"),
+        }
+        if isinstance(row, dict)
+        else None
+    )
+    valid = (
+        isinstance(actual, dict)
+        and expected is not None
+        and all(actual.get(key) == value for key, value in expected.items())
+    )
+    image = actual.get("image") if isinstance(actual, dict) else None
+    if image is not None:
+        valid = valid and (
+            isinstance(image, dict)
+            and set(image) == {"sha256", "bytes", "width", "height", "dpi"}
+            and _is_sha256(image.get("sha256"))
+            and type(image.get("bytes")) is int
+            and image["bytes"] > 0
+            and type(image.get("width")) is int
+            and image["width"] > 0
+            and type(image.get("height")) is int
+            and image["height"] > 0
+            and type(image.get("dpi")) in {int, float}
+            and image["dpi"] > 0
+        )
+    if not valid:
+        _add(
+            errors,
+            "source_identity_mismatch",
+            f"Provenance spread differs from the manifest input for {page_id}",
+            page_id=page_id,
+        )
+
+
 def _read_hash(source: Any, route_page: dict[str, Any] | None) -> str | None:
-    """The hash of the file the engine read: a page-image carrier, a page image, or the source."""
+    """The hash of the file the engine read: a carrier, page image, or source."""
     if not isinstance(source, dict):
         return None
     manifest_input = route_page.get("input") if route_page is not None else None
-    if isinstance(manifest_input, dict) and manifest_input.get("kind") == KIND:
+    if isinstance(manifest_input, dict) and (
+        manifest_input.get("kind") == KIND or isinstance(manifest_input.get("carrier"), dict)
+    ):
         try:
             return read_sha256(manifest_input, source["page_number"])
         except (KeyError, IndexError, TypeError):

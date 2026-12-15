@@ -575,6 +575,11 @@
           "required": false,
           "takes_value": true
         },
+        "--add-pages": {
+          "choices": null,
+          "required": false,
+          "takes_value": true
+        },
         "--json": {
           "choices": null,
           "required": false,

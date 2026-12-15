@@ -320,6 +320,8 @@ def run(
     _reproducibility_profile: dict[str, Any] | None = None,
     resumable: bool = False,
     _phase_observer: PhaseObserver | None = None,
+    _spread_split: dict[str, Any] | None = None,
+    _spread_source_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Execute a run, optionally retaining durable generation-zero recovery records."""
     arguments = dict(locals())
@@ -452,6 +454,8 @@ def _run_pages(
     _reproducibility_profile: dict[str, Any] | None = None,
     _phase_observer: PhaseObserver | None = None,
     _checkpoint: Any | None = None,
+    _spread_split: dict[str, Any] | None = None,
+    _spread_source_sha256: str | None = None,
     _carriers: ExitStack,
 ) -> dict[str, Any]:
     """Run the alpha PageLedger loop.
@@ -502,6 +506,35 @@ def _run_pages(
             if callable(getattr(adapter, "close", None)):
                 _carriers.callback(adapter.close)
     recovery_job = _checkpoint.job if _checkpoint is not None else None
+    spread_input_record = None
+    spread_map = _spread_split
+    spread_settings = None
+    spread_output_count = None
+    if recovery_job is not None and recovery_job.get("inputs"):
+        recovered_input = recovery_job["inputs"][0]
+        spread_input_record = recovered_input.get("spread_split")
+        if isinstance(spread_input_record, dict):
+            processing = config.data.get("processing") or {}
+            spread_settings = (
+                processing.get("spread_split") if isinstance(processing, dict) else None
+            )
+            spread_map = {
+                **(spread_settings or {}),
+                "sha256": spread_input_record["sha256"],
+                "pages": spread_input_record["pages"],
+            }
+            _spread_source_sha256 = recovered_input["sha256"]
+            spread_output_count = recovered_input["page_count"]
+    elif spread_map is not None:
+        processing = config.data.get("processing") or {}
+        spread_settings = processing.get("spread_split") if isinstance(processing, dict) else None
+        if spread_settings is None:
+            spread_settings = {
+                key: spread_map[key] for key in ("aspect_threshold", "order", "dpi", "max_side")
+            }
+            if "keep_whole" in spread_map:
+                spread_settings["keep_whole"] = ",".join(map(str, spread_map["keep_whole"]))
+        spread_output_count = len(spread_map["pages"])
     if not dry_run and routes_path is None and recovery_job is None and not config.has_page_types:
         raise ValueError(
             "No extraction route: this config has no taxonomy.page_types, so every page "
@@ -569,9 +602,18 @@ def _run_pages(
     def count_pages(source: Path) -> int:
         if source in images:
             return len(images[source].pages)
+        if spread_map is not None:
+            if spread_output_count is None:
+                raise ValueError("Spread split output page count is missing")
+            return spread_output_count
         return _planned_page_count(source, adapter=adapter, adapter_name=effective_adapter_name)
 
-    if adapter is not None and not dry_run and callable(getattr(adapter, "preflight", None)):
+    if (
+        spread_map is None
+        and adapter is not None
+        and not dry_run
+        and callable(getattr(adapter, "preflight", None))
+    ):
         if cache is not None:
             cache.preflight_once(adapter, input_paths)
         else:
@@ -610,6 +652,7 @@ def _run_pages(
 
     documents: list[dict[str, Any]] = []
     input_entries: list[dict[str, Any]] = []
+    spread_data_by_path: dict[Path, bytes] = {}
     quarantine_queue: list[dict[str, Any]] = []
     provenance_entries: list[dict[str, Any]] = []
     extractor_entries: list[dict[str, Any]] = []
@@ -710,7 +753,25 @@ def _run_pages(
                         page["review"] = True
                     routed_pages.append(page)
             try:
-                source_sha256 = images[source].sha256 if source in images else _sha256_path(source)
+                if source in images:
+                    source_sha256 = images[source].sha256
+                elif spread_map is not None:
+                    from .spread_split import read_verified, verify_page_sizes
+
+                    data, source_sha256 = (
+                        cache.source_bytes(source, _spread_source_sha256)
+                        if cache is not None
+                        else read_verified(source, _spread_source_sha256)
+                    )
+                    verify_page_sizes(
+                        data,
+                        spread_map,
+                        source_sha256=source_sha256,
+                        cache=cache,
+                    )
+                    spread_data_by_path[source] = data
+                else:
+                    source_sha256 = _sha256_path(source)
             except OSError as exc:
                 raise RuntimeError(f"Cannot read input file '{source}': {exc}") from exc
             input_entry: dict[str, Any] = {
@@ -722,6 +783,15 @@ def _run_pages(
                 input_entry.update(kind=KIND, images=images[source].manifest())
                 if images[source].fetch is not None:
                     input_entry["iiif"] = images[source].fetch
+            if spread_map is not None:
+                from .spread_split import renderer_version
+
+                rows_by_number = {row["output_page"]: row for row in spread_map["pages"]}
+                input_entry["spread_split"] = {
+                    "sha256": spread_map["sha256"],
+                    "renderer": renderer_version(),
+                    "pages": [rows_by_number[page["page_number"]] for page in routed_pages],
+                }
             if selected_page_numbers is not None:
                 input_entry["pages"] = pages
             elif selection_by_source is not None:
@@ -812,9 +882,70 @@ def _run_pages(
     reads_images = "image" in input_types and "pdf" not in input_types
     # Built-in pdf_text renders nothing, so its carrier holds no image bytes.
     reads_text = isinstance(adapter, PdfTextAdapter)
+    spread_rows_by_path: dict[Path, dict[int, dict[str, Any]]] = {}
     for input_path, input_entry, document in zip(
         input_paths, input_entries, documents, strict=True
     ):
+        if isinstance(input_entry.get("spread_split"), dict):
+            from .spread_split import image_source as spread_image_source
+            from .spread_split import renderer_version, verify_page_sizes
+
+            source = Path(input_entry["path"])
+            readable = readable_sources.get(source, input_path)
+            split_input = input_entry["spread_split"]
+            source_data = spread_data_by_path.get(input_path)
+            if source_data is None:
+                from .spread_split import read_verified
+
+                source_data, _actual_sha256 = (
+                    cache.source_bytes(readable, input_entry["sha256"])
+                    if cache is not None
+                    else read_verified(readable, input_entry["sha256"])
+                )
+            settings_value = spread_settings
+            if settings_value is None:
+                if spread_map is None:
+                    raise ValueError("Spread split page map is missing")
+                settings_value = {
+                    key: spread_map[key] for key in ("aspect_threshold", "order", "dpi", "max_side")
+                }
+            verify_page_sizes(
+                source_data,
+                {**settings_value, **split_input},
+                source_sha256=input_entry["sha256"],
+                cache=cache,
+            )
+            rows_by_number = {row["output_page"]: row for row in split_input["pages"]}
+            spread_rows_by_path[source] = rows_by_number
+            read_pages = sorted(
+                page["page_number"]
+                for page in document["pages"]
+                if _requires_adapter(page["action"])
+            )
+            carried = [] if reads_text else read_pages
+            runtime_record = {
+                **settings_value,
+                **split_input,
+                "output_page_count": input_entry["page_count"],
+            }
+            split_images = spread_image_source(readable, source_data, runtime_record, carried)
+            image_documents[source] = split_images
+            if dry_run or adapter is None or not read_pages:
+                continue
+            path, sha256 = _carriers.enter_context(carrier(split_images, carried))
+            if recovery_job is None:
+                input_entry["carrier"] = {"sha256": sha256, "derived": True, "pages": carried}
+            elif input_entry.get("carrier", {}).get("sha256") != sha256:
+                recorded = split_input.get("renderer")
+                current = renderer_version()
+                if recorded != current:
+                    raise ValueError(
+                        f"This stage was cut with {recorded}; this machine has {current}. "
+                        f"Finish it with that Poppler."
+                    )
+                raise ValueError("Recovery spread carrier differs from the recorded one")
+            carrier_paths[source] = path
+            continue
         if input_entry.get("kind") != KIND:
             continue
         image_documents[Path(input_entry["path"])] = images[input_path]
@@ -1072,7 +1203,11 @@ def _run_pages(
                 run_id=run_id,
                 page=page,
                 source=source,
-                source_sha256=source_sha256_map[source],
+                source_sha256=(
+                    read_sha256(input_entries_by_path[source], page["page_number"])
+                    if spread_rows_by_path.get(source)
+                    else source_sha256_map[source]
+                ),
                 adapter=adapter,
                 result=result,
                 usage=usage,
@@ -1086,7 +1221,13 @@ def _run_pages(
                 adapter_capabilities=adapter_capabilities,
                 page_cost=page_cost,
                 page_cost_basis=page_cost_basis,
-                source_detail=_source_detail(readable, page, adapter, page_image),
+                source_detail=_source_detail(
+                    readable,
+                    page,
+                    adapter,
+                    page_image,
+                    spread_rows_by_path.get(source, {}).get(page["page_number"]),
+                ),
             )
         )
         phase_clock.switch("quality")
@@ -1606,7 +1747,9 @@ def _adapter_names_match(recorded: Any, configured: str | None) -> bool:
 MAX_PAGE_NUMBER = 1_000_000
 
 
-def _parse_pages_expression(expression: str, page_count: int | None = None) -> list[int]:
+def _parse_pages_expression(
+    expression: str, page_count: int | None = None, *, option: str = "--pages"
+) -> list[int]:
     """Parse a page selection like ``1-8,81,100-110`` into sorted numbers, refusing a
     page past ``page_count`` (when known) before any range is expanded."""
     ranges: list[tuple[int, int]] = []
@@ -1614,17 +1757,17 @@ def _parse_pages_expression(expression: str, page_count: int | None = None) -> l
         part = part.strip()
         match = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
         if match is None:
-            raise ValueError(f"--pages: cannot parse '{part}'; use forms like '1-8,81,100-110'")
+            raise ValueError(f"{option}: cannot parse '{part}'; use forms like '1-8,81,100-110'")
         start = int(match.group(1))
         end = int(match.group(2)) if match.group(2) else start
         if start < 1 or end < start:
-            raise ValueError(f"--pages: invalid range '{part}'")
+            raise ValueError(f"{option}: invalid range '{part}'")
         ranges.append((start, end))
     highest = max(end for _, end in ranges)
     if page_count is not None and highest > page_count:
-        raise ValueError(f"--pages selects page {highest} but the source has {page_count} pages")
+        raise ValueError(f"{option} selects page {highest} but the source has {page_count} pages")
     if highest > MAX_PAGE_NUMBER:
-        raise ValueError(f"--pages: page {highest} is past the end of any source")
+        raise ValueError(f"{option}: page {highest} is past the end of any source")
     numbers: set[int] = set()
     for start, end in ranges:
         numbers.update(range(start, end + 1))
@@ -2025,9 +2168,28 @@ def _build_provenance_entry(
 
 
 def _source_detail(
-    source: Path, page: dict[str, Any], adapter: Any, image: Any | None
+    source: Path,
+    page: dict[str, Any],
+    adapter: Any,
+    image: Any | None,
+    spread_row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A page's own image, and the native pixels of what an engine rendered, when known."""
+    if spread_row is not None:
+        spread: dict[str, Any] = {
+            "source_pdf_page": spread_row["source_pdf_page"],
+            "half": spread_row["half"],
+            "crop_box": spread_row["crop_box"],
+        }
+        if image is not None and image.data is not None:
+            spread["image"] = {
+                "sha256": image.sha256,
+                "bytes": image.bytes,
+                "width": image.width,
+                "height": image.height,
+                "dpi": image.ppi[0],
+            }
+        return {"spread": spread}
     if image is not None:
         return {
             "image": image.record(),

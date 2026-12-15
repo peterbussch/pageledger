@@ -38,6 +38,8 @@ Russian does with pre-1918 letters" (at most two causes there). Under each page:
 - "From the record", folded: the page's codes, which
   [warnings.md](warnings.md#in-plain-words) explains, and each reading's ID;
 - the page image beside the selected text;
+- for a spread job, the cut image is rendered from the verified archival PDF;
+  the heading names the cut page's half and original PDF page;
 - the other readings, each compared word by word with the selected text: words
   only the selected text has are struck, the other reading's are underlined. A
   reading with no text at all, such as the empty text layer of a scan, is

@@ -132,6 +132,37 @@ adapter requests with no saved outcome are never retried automatically. Each
 attempt is a resumable run; the [checkpoint specification](checkpoint-spec.md) describes
 its recovery records.
 
+### Add pages to a job
+
+```bash
+pageledger resume jobs/book --add-pages "21-40"
+pageledger resume jobs/book --add-pages "21-40" --raise-limit max_attempt_pages=500
+```
+
+`--add-pages` expands the job's selected source-page set. It is allowed on
+`completed` and `paused_budget` jobs, keeps the recorded source, policy and
+existing page records, and processes only pages that were not selected before.
+Already selected pages are reported as `already_selected`; repeating a range
+with no new pages behaves like ordinary `resume` and adds no history entry.
+Ranges use the source's original page numbers, including for a job that reads
+PDF spreads as cut pages.
+
+The job refuses expansion while `processing`, on `halted` or `failed` jobs, when
+the source inventory is invalid, after the source has changed, or when another
+PageLedger build wrote the job. Settle a halted job first. `--add-pages` cannot
+be combined with `--retry-failed`; an already owed failed-page retry must also
+be settled first. A paused job can add pages and raise limits in one command.
+
+Each expansion appends `selection_history` to `job.json` and `document.json`.
+Its entry records the added page numbers, prior selected count, prior stage
+count, a digest of prior stage plans and disk-verified attempts, the previous
+history digest, and the SHA-256 of the earlier `document.json`. On every refresh
+and `verify`, PageLedger rebuilds that anchor from retained child runs and raw
+files. This catches a removed, reordered or rewritten earlier attempt. The
+history is not a signature: someone who rewrites the whole folder consistently
+can still make it verify. The earlier document hash lets a person compare a
+saved copy from outside the job.
+
 `--adapter-path DIR` on `process` or `resume` loads custom adapters. Use
 `process --review FILE` to supply source-bound human decisions before extraction,
 or `review --apply` to record them afterward. Every job command except `export`
@@ -1030,6 +1061,42 @@ left-to-right print. Only the `image` stage can be read in tiles so far, not
 compare the tiled reading with the literal one in each reading's own order: use
 `reading_order: columns` for the OCR, or contest the job.
 
+## Read two-page spreads as pages
+
+A PDF can contain facing book pages scanned together on one wide sheet.
+`processing.spread_split` makes a cut-page inventory at process time. It uses a
+pure aspect-ratio rule and records every source page and crop box. The default
+threshold is `1.15`; `order: ltr` assigns the left half first, while `rtl` assigns
+the right half first. A range in `keep_whole` preserves fold-out maps or tables
+as one page, marked `half: single`.
+
+```yaml
+processing:
+  spread_split:
+    aspect_threshold: 1.15
+    order: ltr
+    dpi: 300
+    max_side: 2048
+    keep_whole: "12,40-41"
+```
+
+PageLedger reads the archival PDF once, checks its byte count and SHA-256, and
+uses those exact in-memory bytes for geometry and rendering. It refuses sources
+over 2 GiB, short reads, a changed source, or missing page geometry. Poppler
+(`pdfinfo` and `pdftoppm`) and the `pageledger[pdf]` extra are required. Crops
+are rendered to memory and placed in temporary stage carriers; no `split.pdf`
+or cut-image files are written. The job's source hash remains the original PDF
+hash, and every page keeps its cut-page number plus its PDF-page locator and
+half in the document report and exports.
+
+`pdf_text` does not extract the PDF's text layer per half; it returns a blank
+reading, as it does for a page-image carrier. OCR and image-reading stages read
+the carrier. `review` renders the exact recorded box from the archival PDF
+beside its text. `verify` checks the source, map, child-run bindings and retained
+evidence, but does not re-render each crop. For configuration and limits, see
+[the CLI configuration table](cli.md#configuration) and
+[capabilities and limits](capabilities-and-limits.md).
+
 ## One budget for the job
 
 `processing.limits` accepts:
@@ -1037,6 +1104,7 @@ compare the tiled reading with the literal one in each reading's own order: use
 | Field | Enforcement |
 |---|---|
 | `max_attempt_pages` | Counts attempts, not unique pages: every attempted source page at every stage counts, including failed/uncertain attempts. A local batch larger than the remaining allowance is cut to fit; the job then pauses. At process start, PageLedger prints the maximum possible attempts for the selected pages and configured stages when that projection exceeds this limit. |
+| `max_attempt_pages` with `--add-pages` | Added pages count against the existing attempt budget. `--raise-limit` can be used in the same resume command to make room before added pages are scheduled. |
 | `max_image_pages` | Required when image processing is enabled; 0 pauses before the first call except image-first jobs, which require a positive value. Counts image and second-opinion attempts; checked before every call. |
 | `max_local_image_pages` | Required when a `local_image` stage is configured, and accepted only then; 0 pauses the job before that stage's first call. Counts that stage's attempts; checked before every call. |
 | `max_image_requests` | Required positive limit when `processing.tiling` is configured, and accepted only then. Counts the requests the `image` and `second_opinion` stages send: one per tile of a page read in tiles, one per other page. Checked before every page against the tiles planned for it. `usage.image_requests` in `job.json` holds the count. |
@@ -1192,6 +1260,11 @@ While a retry asked for with `resume --retry-failed` is owed, it also holds
 `attempts` the job had when the retry was asked for (see
 [ask again for failed pages](#ask-again-for-failed-pages)). The key is absent
 at any other time.
+After an expansion it also holds optional `selection_history`: oldest first,
+one entry for each nonempty addition. Its anchor covers the selection, ordered
+stage plans and prior outcomes and raw-reading hashes. `verify` rebuilds it from
+disk. `document.json` repeats the history and `report.md` states when pages were
+added.
 The checksum detects inconsistent content. It does not establish authorship
 or prevent deliberate rewriting.
 

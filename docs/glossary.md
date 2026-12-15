@@ -9,6 +9,7 @@ The links point to the main page describing each term.
 | At-rest observation | A check made while reading files; it does not prevent another process from changing them at the same time. | [Replay boundary](capabilities-and-limits.md#verified-replay-boundary) |
 | Attempt page | A page-level record of an extraction attempt; it can include a response and completion details. | [Checkpoint records](checkpoint-spec.md) |
 | Attempt | The name the job's files give a reading (`attempts/`, `attempt_id`). See Reading. | [Durable job and attempts](processing-spec.md#durable-job-and-attempts) |
+| Expansion | Adding previously unselected source pages to an existing job with `resume --add-pages`; prior page records and attempts remain bound by `selection_history`. | [Add pages to a job](processing-spec.md#add-pages-to-a-job) |
 | Authority | The file or record used as the source of truth for a particular decision. | [Artifacts](artifacts.md#what-each-file-answers) |
 | Bundle | A directory containing a verified run, copies of its source files, and an inventory. | [Bundle](cli.md#bundle) |
 | Canonical | The designated record to consult for a fact. It does not mean the record is guaranteed correct. | [Artifacts](artifacts.md#what-each-file-answers) |
@@ -49,6 +50,7 @@ The links point to the main page describing each term.
 | Run | The result of `run`: one extraction tool applied to every page of some files, with the same per-page evidence as a job but no selection, holds or review. Runs are for building and testing pipelines. | [First run](first-run.md) |
 | Selected text | The reading the job chose as a page's text, before any human review. | [Document report](document-report-spec.md) |
 | Snapshot | The folder `fetch` writes from a IIIF server: the page images, the manifest as served, and a record binding each image to its URL. | [Fetch page images from a IIIF server](iiif.md) |
+| Spread split | A recorded map from wide PDF pages to cut pages, rendered from hash-verified archival bytes and linked back to their PDF page. | [Read two-page spreads as pages](processing-spec.md#read-two-page-spreads-as-pages) |
 | Stage | One named part of a job, such as `local_text`, `local_ocr`, or `image`. | [Processing](processing-spec.md) |
 | Taxonomy | The config mapping from page types to actions and optional prompts or review flags. | [Configuration](cli.md#configuration) |
 | Text layer | The text a PDF carries on its pages, as a born-digital PDF does. A scan has none, or one an earlier OCR added. | [Start with local text and OCR](processing-spec.md#start-with-local-text-and-ocr) |

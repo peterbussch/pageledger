@@ -48,11 +48,18 @@ Markdown, each page links to the source page, and its text is in a fenced code
 block, as in [the transcript](document-report-spec.md#report-format-09), so
 that nothing in it is read as Markdown or HTML.
 
+For a spread job, the Markdown source link targets the archival PDF page and a
+second fact names the PDF page and `whole page`, `left half` or `right half`.
+
 ## JSONL
 
 One object per line and page, described by
 [`export-page.schema.json`](../schemas/export-page.schema.json). A reviewed
 page, shown here across several lines:
+
+For a spread job each line also includes `source_page: {number, half}`, where
+`number` is the archival PDF page. This preserves the cut-page number in
+`page_number` while making the source locator explicit.
 
 ```json
 {
@@ -121,6 +128,8 @@ All schema of TEI P5 4.12.0:
   a folder of page images, `facs="../scans/page-12.jpg"`),
   followed by `<div type="page" subtype="reviewed">` or
   `subtype="unreviewed"`.
+- For a spread job, `facs` points to the archival PDF page. Its source
+  description says the spread was cut at the middle and `n` counts cut pages.
 - Each page division also points with `ana` to a category of a `<taxonomy>`
   in the header's `<classDecl>`, which says where the page stands:
   `#pageledger-needs-person` (the job holds it for a person),

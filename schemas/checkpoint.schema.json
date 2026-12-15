@@ -258,6 +258,97 @@
                   "pages"
                 ],
                 "additionalProperties": false
+              },
+              "spread_split": {
+                "type": "object",
+                "required": [
+                  "sha256",
+                  "renderer",
+                  "pages"
+                ],
+                "properties": {
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "renderer": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "pages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "output_page",
+                        "source_pdf_page",
+                        "half",
+                        "source_w_pt",
+                        "source_h_pt",
+                        "crop_box"
+                      ],
+                      "properties": {
+                        "output_page": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "source_pdf_page": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "half": {
+                          "enum": [
+                            "single",
+                            "left",
+                            "right"
+                          ]
+                        },
+                        "source_w_pt": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "source_h_pt": {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        "crop_box": {
+                          "type": "object",
+                          "required": [
+                            "units",
+                            "x",
+                            "y",
+                            "width",
+                            "height"
+                          ],
+                          "properties": {
+                            "units": {
+                              "const": "pdf_points"
+                            },
+                            "x": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "y": {
+                              "type": "number"
+                            },
+                            "width": {
+                              "type": "number",
+                              "exclusiveMinimum": 0
+                            },
+                            "height": {
+                              "type": "number",
+                              "exclusiveMinimum": 0
+                            }
+                          },
+                          "additionalProperties": false
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "required": [

@@ -20,13 +20,14 @@ reviewed as text or blank. For meanings and suggested actions, see the
 | `schema_version` | `"0.1"` |
 | `report_format` | `"0.9"`: `report.md` is written for a reader (see [Report format 0.9](#report-format-09)), the report records `engines`, pages carry `hold_causes`, and `transcript.md` names each selected reading in words; the source is named as in 0.6. `"0.6"`: the source is named by its path relative to the job directory. `"0.5.1"`: by its absolute path. Absent on 0.5.0 reports, which use the legacy renderer. |
 | `job_id`, `created_at` | Job identity and creation timestamp |
-| `source` | Original `path`, exact byte `sha256`, `page_count`, and annotation inventory; for page images also `kind` and the page manifest `images`, and `sha256` is the manifest's hash; for a IIIF snapshot also `iiif` (see [durable job and attempts](processing-spec.md#durable-job-and-attempts)) |
+| `source` | Original `path`, exact byte `sha256`, `page_count`, and annotation inventory; for page images also `kind` and the page manifest `images`, and `sha256` is the manifest's hash; for a spread job also the full `spread_split` map from PDF pages to cut pages; for a IIIF snapshot also `iiif` (see [durable job and attempts](processing-spec.md#durable-job-and-attempts)) |
 | `selected_pages` | Unique, one-based source page numbers requested for this job |
 | `status` | `processing` (not finished: interrupted or still running), `completed`, `halted`, or `paused_budget`; completion does not mean human review |
 | `pages` | The selected-page inventory, including pages without attempts or selected text |
 | `usage` | `attempt_pages`, `image_calls`, `tokens`, `cost_usd`, and `cost_known`; optional `known_cost_usd`, `tokens_known`, `paid_cost_known`, `paid_tokens_known`, `local_image_calls` and `image_requests` (jobs with `processing.tiling`) |
 | `limits` | The job's recorded execution limits |
 | `limits_history` | Optional. Each limit raised by `resume --raise-limit`, oldest first: `limit`, `previous`, `value` and `at`. Absent until a limit is raised. |
+| `selection_history` | Optional. Each `resume --add-pages` expansion, oldest first, with the added pages and the prior selection, stages and evidence anchor. Absent until pages are added. |
 | `hold_policy` | The rules the job's holds were set by: `"0.6"`, `"0.6.1"`, `"0.8"` or `"0.9"` (see [selection and escalation](#selection-and-escalation)). Absent from jobs written before 0.6. |
 | `stage_accounting` | Optional. For each configured stage, `stage`, `pages_read` and, when no page reached it, `reason`. Absent from older reports, which still verify with their original fields. |
 | `engines` | Report format 0.9. For each configured stage, the engine it ran, copied from the job's policy so that `report.md` and the review view can name each reading by what made it: `adapter`, and `lang` for `pdf_ocr` (its Tesseract language, `eng` when the config names none) or `model` for `vision` (the model the stage asked for; the model the endpoint served is in the attempt's image evidence). No other adapter option is copied. Absent from older reports. |
@@ -34,7 +35,7 @@ reviewed as text or blank. For meanings and suggested actions, see the
 | `relocations` | Optional. Each `review --apply` or `adjudicate --decisions` change made to the job outside the directory it was written in: `root` (where it was made), `command` (`review-job`, the earlier name of `review --apply`, or `adjudicate`), and `at`. Rendered as a "Changed elsewhere" line, which names `review --apply` for `review-job`. Absent until such a change. |
 | `source_retention` | Explicit source capture, preservation, removal eligibility, and removal state |
 | `next_action` | One human-readable action for the document |
-| `counts` | `source_pages`, `selected_pages`, `processed_pages`, `selected_outputs`, and `unresolved_pages`; `adjudicated_pages` in contested jobs; `corrected_pages`, the pages whose selected text is a person's [correction](#corrected-text), only when there is one |
+| `counts` | `source_pages`, `selected_pages`, `processed_pages`, `selected_outputs`, and `unresolved_pages`; `source_pdf_pages` for a spread job; `adjudicated_pages` in contested jobs; `corrected_pages`, the pages whose selected text is a person's [correction](#corrected-text), only when there is one |
 | `transcript` | `path: "transcript.md"` and the SHA-256 of its complete serialized UTF-8 bytes |
 
 `source.page_count` and `counts.source_pages` are null when source inspection
@@ -71,6 +72,9 @@ The source retention values in this version are `capture: "present"`,
 Each page includes `page_id`, `page_number`, `source_sha256`, `attempts`,
 `selected_attempt`, `disposition`, `review_reasons`, nullable `review`, and
 `next_action`. The report adds `source_link` and nullable `selected_output`.
+On a spread job it also adds `source_page: {number, half}`; `number` is the
+archival PDF page and `half` is `single`, `left` or `right`. The source link
+opens that PDF page.
 `selected_output` contains the chosen `attempt_id`, relative artifact `path`,
 `sha256`, `format`, and exact `text`.
 

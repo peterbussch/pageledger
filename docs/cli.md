@@ -37,7 +37,7 @@ such as stage, route and disposition are defined in the
 | `fetch` | `fetch URL --out DIR [--pages RANGE] [--delay SECONDS] [--max-image-bytes N] [--resume] [--json]` | Every selected canvas fetched. | Some canvases missing (the snapshot is `incomplete`), or runtime error. |
 | `doctor` | `doctor [--config FILE] [--all] [--json]` | Diagnostics reported; findings do not change the exit code. | Runtime error. |
 | `run` | `run INPUT... (--config FILE | --adapter text|pdf_text|pdf_ocr) --out DIR [--pages RANGE] [--routes FILE] [--resumable] [--dry-run] [--json] [--log-level LEVEL] [--adapter-path DIR]` | Run completed, including partial results without failed or unattempted pages. | Partial run with failed or unattempted pages, or runtime error. |
-| `resume` | `resume RUN_DIR [--adapter-path DIR] [--raise-limit LIMIT=VALUE] [--retry-failed] [--json]` | Work resumed, paused, or already finalized. | Halted/failed result or runtime error. |
+| `resume` | `resume RUN_DIR [--adapter-path DIR] [--raise-limit LIMIT=VALUE] [--retry-failed] [--add-pages RANGE] [--json]` | Work resumed, pages added to a document job, paused, or already finalized. | Halted/failed result or runtime error. |
 | `rerun` | `rerun PARENT_DIR --config FILE --out DIR [--dry-run] [--json] [--log-level LEVEL] [--adapter-path DIR]` | Rerun completed. | Any partial execution result or runtime error. |
 | `compare` | `compare RUN_A RUN_B [--json]` | Comparison written, including when changes are unranked. | Runtime error. |
 | `classify` | `classify [INPUT...] --out FILE [--config FILE] [--from-run DIR] [--adapter SPEC] [--adapter-path DIR] [--json]` | Route map written. | Runtime error. |
@@ -341,6 +341,11 @@ runs only if its module is in a folder given with `--adapter-path`, outside the
 job or run, and the object is defined there. From these records only an adapter
 class or object (with `supports` and `extract`) is built, never a plain function.
 `--retry-failed` and `--raise-limit` apply only to document jobs.
+`--add-pages RANGE` adds source pages to a completed or budget-paused document
+job; it cannot be combined with `--retry-failed`. The job keeps its source and
+processing policy, and already selected pages stay as they are. A halted job
+must first be settled with ordinary resume or `--retry-failed`. See
+[add pages to a job](processing-spec.md#add-pages-to-a-job).
 `--retry-failed` asks again for a page when all of these hold:
 
 - no person has reviewed the page;
@@ -567,6 +572,11 @@ source's recorded path fail. For a IIIF snapshot it also reports
 [deposit a job](share-and-cite.md#deposit-a-job).
 A passing job's JSON result also includes `page_coverage`, counted from the
 evidence that just verified. A failing result has no `page_coverage`.
+For a job expanded with `--add-pages`, it also reports `selection` with the
+initial page count, total added pages, and number of expansions. Verification
+binds each expansion to the prior page selection, stages, and disk-verified
+readings. The checksummed job is not signed; a coordinated rewrite of the job,
+its child runs and its report can still verify.
 
 | Field | Meaning |
 |---|---|
@@ -892,6 +902,7 @@ Configuration sections and defaults:
 | `processing.lexicon` | mapping | Optional; `provider: pymorphy3` with `language: ru`, or `provider: wordlist` with `path`; `rough_below` (a share above 0, at most 1, default 1) only with the `rough` trigger. Needs the `rough` trigger or `contest`. |
 | `processing.contest` | mapping | Optional; `{rules}`, one of `ru-print-0.1`, `ru-print-0.2`, `ru-print-0.3`, `latin-print-0.1`. Needs an `image` or `local_image` stage. See [contest a model's reading](processing-spec.md#contest-a-models-reading). |
 | `processing.tiling` | mapping | Optional; `stages` (the stages read in tiles: `[image]`, the only one supported so far), `layout` (`local_text`, `local_ocr` or `second_ocr`, a stage whose adapter reports a layout), `min_line_pixels` (positive integer, default `32`), `max_tiles` (1–99, default `24`). Requires `processing.limits.max_image_requests`. See [Read dense pages in tiles](processing-spec.md#read-dense-pages-in-tiles). |
+| `processing.spread_split` | mapping | Optional for PDF document jobs only: `aspect_threshold` (finite 1–4, default `1.15`), `order` (`ltr` or `rtl`, default `ltr`), `dpi` (72–1200, default `300`), `max_side` (256–4096, default `2048`), and optional `keep_whole` page-range string. Requires Poppler and the `pdf` extra; cannot be combined with `processing.tiling`. Source files are limited to 2 GiB. See [Read two-page spreads as pages](processing-spec.md#read-two-page-spreads-as-pages). |
 | `processing.limits.max_image_requests` | positive integer | Required with `processing.tiling` and accepted only then: the image requests (one per tile) the paid stages may send. |
 | `processing.links.article`, `.custody` | non-empty strings | Optional caller-supplied links; PageLedger does not verify them. |
 | `processing.benchmark` | mapping | Optional; `{stage, every_nth_page}` requires an enabled stage and positive integer interval. |

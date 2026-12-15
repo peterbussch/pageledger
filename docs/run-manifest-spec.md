@@ -8,7 +8,7 @@ is the durable pointer to every other artifact in the run directory.
 ```json
 {
   "schema_version": "0.1",
-  "pageledger_version": "0.9.2",
+  "pageledger_version": "0.10.0",
   "run_id": "run-20260619T193000000000Z",
   "parent_run_id": null,
   "run_depth": 0,
@@ -90,7 +90,7 @@ is the durable pointer to every other artifact in the run directory.
 | `started_at` | ISO timestamp | Run start time in UTC. |
 | `completed_at` | ISO timestamp or null | Run completion time in UTC. |
 | `status` | string | `completed`, `failed`, or `partial`. |
-| `inputs` | array | Source files and checksums. Each entry carries `path`, `sha256`, and `page_count` (the source's full size). When `--pages` or a rerun limits the run, the entry also carries the selection expression as `pages` (e.g. `"1-8,81"`). |
+| `inputs` | array | Source files and checksums. Each entry carries `path`, `sha256`, and `page_count` (the source's full size). When `--pages` or a rerun limits the run, the entry also carries the selection expression as `pages` (e.g. `"1-8,81"`). A document-job stage reading a spread also carries the job map hash, Poppler renderer, and just the cut rows it reads. |
 | `skipped_inputs` | array | Optional. Names of hidden files (such as `.DS_Store` and `._*` sidecars) found in input directories and skipped. Present only when a file was skipped. |
 | `config` | object | Run-directory config snapshot path, checksum, and source config paths. |
 | `extractors` | array | Extractor adapters and model/version metadata. Current writers may add an optional `reproducibility_profile` containing the profile envelope and `profile_sha256`; it is path-free and omitted when an adapter has no hook. See [the reproducibility profile](#the-reproducibility-profile). |
@@ -178,6 +178,22 @@ are empty pages of the same size, and so is every page for the built-in
 `pdf_text`, which reads text layers and renders nothing. The same images and pages always give the
 same bytes, so `verify` can rebuild the carrier and compare its hash. The
 carrier is never the record of custody: the images are.
+
+## Spread inputs
+
+Only a stage run created by a document job can have `spread_split`; `pageledger
+run` does not accept this processing setting. The input `sha256` remains the
+archival PDF's SHA-256, and `page_count` is the job's cut-page count. The optional
+`spread_split` object contains the full map's `sha256`, the `renderer` version,
+and `pages`, the geometry rows for pages routed in this stage. A `carrier` may
+also be present when an adapter read pages. It is a temporary PDF built from
+crop images rendered in memory from the verified archival bytes. It is not
+stored in the run directory. The provenance line records the carrier hash the
+adapter read plus the crop locator; the job and report retain the archival hash.
+
+`verify` checks the stage rows against the route and provenance, and verifies
+the carrier hash as the engine input. It does not rebuild a spread carrier,
+because that would require rendering with the original Poppler build.
 
 ## Adapter escalation
 

@@ -155,6 +155,7 @@ def _pages(root: Path, recorded_root: Path, report: dict, reviewed_only: bool) -
                 "job_id": report["job_id"],
                 "source_sha256": page["source_sha256"],
                 "page_number": page["page_number"],
+                **({"source_page": page["source_page"]} if "source_page" in page else {}),
                 "page_id": page["page_id"],
                 "disposition": page["disposition"],
                 "state": _state(page, report),
@@ -309,6 +310,12 @@ def _md(report: dict, pages: list[dict], source: str) -> str:
         # Quoted whole, so that a colon in a file name cannot make a scheme such as javascript:.
         target = quote(source) + quote(path) + fragment
         lines += [f"## Page {page['page_number']}", "", f"- {_link('Source page', target)}"]
+        source_page = page.get("source_page")
+        if source_page is not None:
+            half = {"single": "whole page", "left": "left half", "right": "right half"}[
+                source_page["half"]
+            ]
+            lines.append(f"- PDF page {source_page['number']}, {half}")
         lines += [f"- {label}: {_plain(value)}" for label, value in _facts(report, page)]
         if page["text"] is not None:
             lines += ["", fenced(page["text"]).removesuffix("\n")]
@@ -337,6 +344,8 @@ def _tei(report: dict, pages: list[dict], source: str) -> str:
     ref = ET.SubElement(source_p, "ref", target=quote(source))
     ref.text = title
     ref.tail = f", SHA-256 {report['source']['sha256']}"
+    if report["source"].get("spread_split") is not None:
+        ref.tail += "; spreads were cut at the middle and n counts the cut pages"
     encoding = ET.SubElement(header, "encodingDesc")
     engines = {
         f"{_reader(report, page)}: {_engine(page['attempt'])}" for page in pages if page["attempt"]

@@ -117,6 +117,17 @@ embedded image has the page's proportions (within 3%) and the `pdf` extra is
 installed. A page whose largest image has other proportions, such as a
 born-digital page with a figure, gets no `native_pixels`; nothing is claimed.
 
+### Spread cuts
+
+For a spread job, `source.page_number` is the cut-page number and
+`source.sha256` is the temporary carrier hash the adapter read. `source.spread`
+records `source_pdf_page`, `half` (`single`, `left` or `right`) and the exact
+`crop_box` in PDF points. When the stage rendered the cut, `spread.image` also
+records its PNG SHA-256, byte count, pixel dimensions and effective DPI. The
+job input binds that crop to the full map hash and archival PDF SHA-256. No
+cut-image file is retained; verification checks the recorded map and evidence
+without claiming to re-render the crop.
+
 ## Design notes
 
 - Confidence values may be heuristic. Preserve raw route, extractor, and
