@@ -413,9 +413,10 @@ def unaccounted_evidence(
     without a kept descriptor (a failure, or an unknown outcome) leaves no record of
     the image it sent, and an adapter chooses its own file names, so while any such
     page exists, a regular JPEG file directly in ``evidence/`` is accounted for too.
-    ``why`` is ``symlink``, ``hidden`` (a dot name, which the caller may treat as a
-    stray copy artifact) or ``unrecorded``. Symlinks and hidden folders are not
-    entered.
+    ``why`` is ``symlink``, ``hidden`` (a dot-named regular file outside any
+    hidden directory, which the caller may treat as a stray copy artifact) or
+    ``unrecorded``. Symlinks are not entered; hidden directories are reported
+    and entered so symlinks or extra files inside them are caught too.
     """
     directory = root / "evidence"
     if directory.is_symlink():
@@ -437,16 +438,23 @@ def unaccounted_evidence(
     pending = [directory]
     while pending:
         current = pending.pop()
+        in_hidden_dir = any(part.startswith(".") for part in current.relative_to(directory).parts)
         with os.scandir(current) as entries:
             for entry in entries:
                 path = Path(entry.path)
                 relative = path.relative_to(root).as_posix()
                 if entry.is_symlink():
                     found.append((relative, "symlink"))
-                elif entry.name.startswith("."):
-                    found.append((relative, "hidden"))
                 elif entry.is_dir(follow_symlinks=False):
+                    if entry.name.startswith("."):
+                        found.append((relative, "unrecorded"))
                     pending.append(path)
+                elif (
+                    not in_hidden_dir
+                    and entry.name.startswith(".")
+                    and entry.is_file(follow_symlinks=False)
+                ):
+                    found.append((relative, "hidden"))
                 elif relative not in named and not sent_for_unrecorded_page(entry):
                     found.append((relative, "unrecorded"))
     return sorted(found)

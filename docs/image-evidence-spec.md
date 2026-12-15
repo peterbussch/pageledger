@@ -9,9 +9,10 @@ From 0.10.1, `verify` also accounts for every file under a run's `evidence/`.
 Each must be an image some provenance line names. A failed request leaves no
 record of the image it sent, and an adapter chooses its own file names, so in a
 run where `run.log` records a failed request, a JPEG file directly in
-`evidence/` is accepted too. Any other file fails with
-`evidence_artifact_unreferenced`, and a
-symbolic link with `evidence_path_invalid`. A hidden file, such as the `._`
+`evidence/` is accepted too. Any other file or hidden directory fails with
+`evidence_artifact_unreferenced`, and a symbolic link (including inside a
+hidden directory) fails with `evidence_path_invalid`. A hidden regular
+non-symlink file outside hidden directories, such as `.DS_Store` or the `._`
 copies an exFAT drive leaves, is named in a `stray_file` warning.
 
 | Field | Meaning |

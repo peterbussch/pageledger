@@ -49,6 +49,14 @@ from .image_source import (
     snapshot_warnings,
 )
 from .policy import generative_page_ids, rebuild_policy_queues
+from .quality import (
+    _alphabetic_tokens,
+    _content_coverage_metrics,
+    _output_integrity,
+    _quality_text,
+    _repetition_evidence,
+    _text_quality_metrics,
+)
 from .replay import ReplayError, _validate_reproducibility_profile
 from .source_index import find_indexed
 from .spread_split import valid_stage_input
@@ -156,8 +164,26 @@ _NORMALIZED_RULES_SINCE = (0, 9, 0)  # numbers are read only where separators gr
 _GRADE_RULES_SINCE = (0, 3, 0)
 _QUEUE_RULES_SINCE = (0, 6, 0)  # model readings join the review queue
 _COST_RULES_SINCE = (0, 5, 0)
+_QUALITY_METRICS_SINCE = (0, 9, 1)  # spacing caron is not a foreign script letter
+_QUALITY_INTEGRITY_SINCE = (0, 5, 0)
 # The first PageLedger that records the hash of every artifact in its manifest.
 _ARTIFACT_HASHES_SINCE = (0, 10, 1)
+_RUN_LOG_STATUSES = frozenset(
+    {
+        "dry_run_complete",
+        "run_complete",
+        "extracted",
+        "budget_exceeded",
+        "failed",
+        "invalid_result",
+        "retry",
+        "aligned",
+    }
+)
+_SUMMARY_LOG_STATUSES = frozenset({"dry_run_complete", "run_complete"})
+_PAGE_LOG_STATUSES = frozenset(
+    {"extracted", "budget_exceeded", "failed", "invalid_result", "retry"}
+)
 # What grading adds to a quality line after the page's recovery record holds it.
 _GRADE_FIELDS = frozenset({"grade", "grade_basis", "grade_detail"})
 # The exact text PageLedger writes for each parsed artifact; see artifacts.py.
@@ -403,7 +429,7 @@ def verify_run(
                 artifact=relative,
             )
 
-    _check_artifact_hashes(manifest, declarations, paths, errors)
+    _check_artifact_hashes(manifest, loaded.get("route_map"), declarations, paths, errors)
 
     snapshot = loaded.get("config_snapshot")
     if "normalized_dir" in absent and (
@@ -545,6 +571,15 @@ def verify_run(
     route_sources: list[Any] = []
     if isinstance(route, dict):
         _check_identity(route, run_id, schema_version, errors, paths["route_map"].name)
+        if manifest.get("pageledger_version") != route.get("pageledger_version"):
+            _add(
+                errors,
+                "version_mismatch",
+                "manifest.json and route-map.yml record different PageLedger versions",
+                artifact="manifest.json",
+                manifest=manifest.get("pageledger_version"),
+                route_map=route.get("pageledger_version"),
+            )
         documents = route.get("documents")
         if not isinstance(documents, list):
             _add(errors, "artifact_structure_invalid", "Route documents must be a list")
@@ -1100,23 +1135,15 @@ def verify_run(
 
     log_entries = loaded.get("run_log")
     if isinstance(log_entries, list):
-        for line_number, entry in enumerate(log_entries, start=1):
-            _check_identity(
-                entry,
-                run_id,
-                schema_version,
-                errors,
-                paths["run_log"].name,
-                line_number=line_number,
-            )
-            if not isinstance(entry.get("status"), str):
-                _add(
-                    errors,
-                    "artifact_structure_invalid",
-                    "Run log status must be a string",
-                    artifact=paths["run_log"].name,
-                    line_number=line_number,
-                )
+        _check_run_log(
+            log_entries,
+            manifest,
+            summary,
+            route_pages,
+            provenance,
+            paths["run_log"].name,
+            errors,
+        )
         failed_page_ids = {
             entry.get("page_id")
             for entry in log_entries
@@ -1284,6 +1311,7 @@ def _check_derived(
     strict_alignment = written is not None and written >= _NORMALIZED_RULES_SINCE
     alignments = derived if strict_alignment else {**derived, **normalized}
 
+    run_writer = manifest.get("pageledger_version")
     for page_id, entry in quality.items():
         prov = provenance.get(page_id)
         result = prov.get("result") if isinstance(prov, dict) else None
@@ -1303,6 +1331,17 @@ def _check_derived(
                     artifact="quality.jsonl",
                     page_id=page_id,
                 )
+        verified_path = verified_raw.get(page_id)
+        if verified_path is not None:
+            _check_quality_from_raw(
+                page_id,
+                entry,
+                result if isinstance(result, dict) else None,
+                verified_path,
+                run_writer,
+                errors,
+                warnings,
+            )
         if "grade" not in entry:
             continue
         try:
@@ -1375,6 +1414,300 @@ def _check_derived(
             )
 
 
+def _check_run_log(
+    log_entries: list[Any],
+    manifest: dict[str, Any],
+    summary: dict[str, Any],
+    route_pages: dict[str, dict[str, Any]],
+    provenance: dict[str, dict[str, Any]],
+    artifact: str,
+    errors: list[dict[str, Any]],
+) -> None:
+    """Check run.log entry identities, statuses, uniqueness and summary coherence."""
+    run_id = manifest.get("run_id")
+    schema_version = manifest.get("schema_version")
+    execution_mode = manifest.get("execution_mode")
+    expected_summary_status = "dry_run_complete" if execution_mode == "dry_run" else "run_complete"
+    summary_lines: list[tuple[int, dict[str, Any]]] = []
+    page_entries_seen = False
+    extracted_pages: set[str] = set()
+    failed_pages: set[str] = set()
+    budget_exceeded_count = 0
+
+    for line_number, entry in enumerate(log_entries, start=1):
+        _check_identity(
+            entry,
+            run_id,
+            schema_version,
+            errors,
+            artifact,
+            line_number=line_number,
+        )
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in _RUN_LOG_STATUSES:
+            _add(
+                errors,
+                "artifact_structure_invalid",
+                "Run log status must be a known PageLedger status string",
+                artifact=artifact,
+                line_number=line_number,
+            )
+            continue
+        if status in _SUMMARY_LOG_STATUSES:
+            summary_lines.append((line_number, entry))
+            if status != expected_summary_status or (
+                "execution_mode" in entry and entry.get("execution_mode") != execution_mode
+            ):
+                _add(
+                    errors,
+                    "run_log_mismatch",
+                    f"Run log summary status {status!r} does not match execution_mode "
+                    f"{execution_mode!r}",
+                    artifact=artifact,
+                    line_number=line_number,
+                )
+            for field in ("pages_total", "pages_extracted", "pages_skipped", "pages_routed_review"):
+                if field in entry and field in summary and entry[field] != summary[field]:
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log summary {field} differs from manifest.summary",
+                        artifact=artifact,
+                        line_number=line_number,
+                        expected=summary[field],
+                        actual=entry[field],
+                    )
+        elif status == "aligned":
+            if manifest.get("alignment") is None:
+                _add(
+                    errors,
+                    "run_log_mismatch",
+                    "Run log records alignment, but manifest.json has no alignment metadata",
+                    artifact=artifact,
+                    line_number=line_number,
+                )
+        elif status in _PAGE_LOG_STATUSES:
+            page_entries_seen = True
+            page_id = entry.get("page_id")
+            if not isinstance(page_id, str) or page_id not in route_pages:
+                _add(
+                    errors,
+                    "unknown_page_reference",
+                    f"Run log {status} entry references unknown page {page_id!r}",
+                    artifact=artifact,
+                    line_number=line_number,
+                )
+                continue
+            if status == "extracted":
+                if page_id in extracted_pages:
+                    _add(
+                        errors,
+                        "run_log_duplicate",
+                        f"Run log records extracted more than once for {page_id}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                elif page_id not in provenance:
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log records extracted for {page_id}, which has no provenance entry",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                extracted_pages.add(page_id)
+            elif status in {"failed", "invalid_result"}:
+                if page_id in failed_pages:
+                    _add(
+                        errors,
+                        "run_log_duplicate",
+                        f"Run log records failure more than once for {page_id}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                elif page_id in provenance:
+                    _add(
+                        errors,
+                        "run_log_mismatch",
+                        f"Run log records failure for extracted page {page_id}",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+                failed_pages.add(page_id)
+            elif status == "budget_exceeded":
+                budget_exceeded_count += 1
+                if budget_exceeded_count > 1:
+                    _add(
+                        errors,
+                        "run_log_duplicate",
+                        "Run log records more than one budget_exceeded entry",
+                        artifact=artifact,
+                        line_number=line_number,
+                        page_id=page_id,
+                    )
+
+    if len(summary_lines) > 1:
+        for line_number, _ in summary_lines[1:]:
+            _add(
+                errors,
+                "run_log_duplicate",
+                "Run log contains more than one run summary entry",
+                artifact=artifact,
+                line_number=line_number,
+            )
+    if summary_lines and (page_entries_seen or provenance):
+        for line_number, _ in summary_lines:
+            _add(
+                errors,
+                "run_log_mismatch",
+                "Run log contains a summary entry alongside extracted pages or per-page entries",
+                artifact=artifact,
+                line_number=line_number,
+            )
+
+
+def _check_quality_from_raw(
+    page_id: str,
+    entry: dict[str, Any],
+    result: dict[str, Any] | None,
+    raw_path: Path,
+    run_writer: Any,
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """Derive text-bound quality metrics from the verified raw reading and compare."""
+    try:
+        raw_text = raw_path.read_bytes().decode("utf-8")
+        raw_format = result.get("format") if isinstance(result, dict) else None
+        if raw_format == "json":
+            try:
+                content: Any = json.loads(raw_text)
+            except ValueError:
+                content = raw_text
+        else:
+            content = raw_text
+        text = _quality_text(content)
+        character_count = len(text)
+        tokens = _alphabetic_tokens(text)
+        token_lengths = [len(token) for token in tokens]
+        word_count = len(token_lengths)
+        expected_tq = _text_quality_metrics(
+            text,
+            character_count=character_count,
+            token_lengths=token_lengths,
+        )
+        expected_tq.update(_content_coverage_metrics(text, tokens))
+        repetition_metrics, _ = _repetition_evidence(text)
+        expected_tq.update(repetition_metrics)
+    except (*_DERIVATION_ERRORS, OSError) as exc:
+        _add(
+            errors,
+            "quality_evidence_mismatch",
+            f"Quality metrics for {page_id} cannot be derived from its raw reading: {exc}",
+            artifact="quality.jsonl",
+            page_id=page_id,
+        )
+        return
+
+    if entry.get("character_count") != character_count:
+        _add(
+            errors,
+            "quality_evidence_mismatch",
+            f"quality.jsonl gives {page_id} character_count {entry.get('character_count')}, "
+            f"but its raw reading has {character_count}",
+            artifact="quality.jsonl",
+            page_id=page_id,
+            expected=character_count,
+            actual=entry.get("character_count"),
+        )
+    if entry.get("word_count") != word_count:
+        _differs(
+            run_writer,
+            _GRADE_RULES_SINCE,
+            errors,
+            warnings,
+            "quality_evidence_mismatch",
+            f"quality.jsonl gives {page_id} word_count {entry.get('word_count')}, "
+            f"but its raw reading has {word_count}",
+            artifact="quality.jsonl",
+            page_id=page_id,
+            expected=word_count,
+            actual=entry.get("word_count"),
+        )
+    recorded_tq = entry.get("text_quality")
+    run_written = _version(run_writer)
+    if isinstance(recorded_tq, dict):
+        if run_written is None or run_written >= _QUALITY_METRICS_SINCE:
+            tq_differs = recorded_tq != expected_tq
+        else:
+            tq_differs = any(
+                recorded_tq[key] != expected_tq[key] for key in recorded_tq if key in expected_tq
+            )
+        if tq_differs:
+            _differs(
+                run_writer,
+                _QUALITY_METRICS_SINCE,
+                errors,
+                warnings,
+                "quality_evidence_mismatch",
+                f"quality.jsonl text_quality for {page_id} does not match its raw reading",
+                artifact="quality.jsonl",
+                page_id=page_id,
+            )
+    elif "text_quality" in entry and recorded_tq is not None:
+        _add(
+            errors,
+            "quality_evidence_mismatch",
+            f"quality.jsonl text_quality for {page_id} must be a mapping",
+            artifact="quality.jsonl",
+            page_id=page_id,
+        )
+    recorded_oi = entry.get("output_integrity")
+    if isinstance(recorded_oi, dict):
+        parent_cc = recorded_oi.get("parent_character_count")
+        parent_quality = (
+            {"character_count": parent_cc}
+            if isinstance(parent_cc, int) and not isinstance(parent_cc, bool) and parent_cc >= 0
+            else None
+        )
+        expected_oi, _ = _output_integrity(text, parent_quality)
+        if recorded_oi != expected_oi:
+            _differs(
+                run_writer,
+                _QUALITY_INTEGRITY_SINCE,
+                errors,
+                warnings,
+                "quality_evidence_mismatch",
+                f"quality.jsonl output_integrity for {page_id} does not match its raw reading",
+                artifact="quality.jsonl",
+                page_id=page_id,
+            )
+    embedded = entry.get("embedded_text_comparison")
+    if isinstance(embedded, dict):
+        embedded_chars = embedded.get("embedded_character_count")
+        if isinstance(embedded_chars, int) and not isinstance(embedded_chars, bool):
+            expected_delta = character_count - embedded_chars
+            expected_ratio = (
+                None if embedded_chars == 0 else round(character_count / embedded_chars, 4)
+            )
+            if (
+                embedded.get("character_delta") != expected_delta
+                or embedded.get("character_ratio") != expected_ratio
+            ):
+                _add(
+                    errors,
+                    "quality_evidence_mismatch",
+                    f"quality.jsonl embedded_text_comparison for {page_id} is inconsistent "
+                    "with character_count",
+                    artifact="quality.jsonl",
+                    page_id=page_id,
+                )
+
+
 def _differs(
     writer: Any,
     since: tuple[int, ...],
@@ -1384,17 +1717,14 @@ def _differs(
     message: str,
     **details: Any,
 ) -> None:
-    """Report evidence that differs from what verify derives: an error for a run whose
-    writer shares this verifier's rules, a warning for an older one."""
+    """Report evidence that differs from what verify derives: an error when the writer
+    shares this verifier's rules or omitted its version, a warning for an explicitly
+    older version."""
     written = _version(writer)
-    if written is not None and written >= since:
+    if written is None or written >= since:
         _add(errors, code, message, **details)
         return
-    written_by = (
-        f"PageLedger {writer}"
-        if isinstance(writer, str)
-        else "a PageLedger that did not record its version"
-    )
+    written_by = f"PageLedger {writer}"
     _add(
         warnings,
         "derived_evidence_differs",
@@ -1432,6 +1762,7 @@ def _check_written_form(
 
 def _check_artifact_hashes(
     manifest: dict[str, Any],
+    route: Any,
     declarations: dict[str, Any],
     paths: dict[str, Path],
     errors: list[dict[str, Any]],
@@ -1444,6 +1775,8 @@ def _check_artifact_hashes(
     recorded = manifest.get("artifact_sha256")
     if recorded is None:
         writers = [manifest.get("pageledger_version")]
+        if isinstance(route, dict):
+            writers.append(route.get("pageledger_version"))
         alignment = manifest.get("alignment")
         if isinstance(alignment, dict):
             writers.append(alignment.get("pageledger_version"))
@@ -1630,16 +1963,25 @@ def _check_cost_derived(
         if expected.get(key, absent) != cost.get(key, absent)
     )
     if differing:
-        _differs(
-            manifest.get("pageledger_version"),
-            _COST_RULES_SINCE,
-            errors,
-            warnings,
-            "cost_evidence_mismatch",
-            "cost.json is not the report that provenance.jsonl and the config give",
-            artifact="cost.json",
-            differing_fields=differing,
-        )
+        if any(key in cost for key in differing):
+            _add(
+                errors,
+                "cost_evidence_mismatch",
+                "cost.json is not the report that provenance.jsonl and the config give",
+                artifact="cost.json",
+                differing_fields=differing,
+            )
+        else:
+            _differs(
+                manifest.get("pageledger_version"),
+                _COST_RULES_SINCE,
+                errors,
+                warnings,
+                "cost_evidence_mismatch",
+                "cost.json is not the report that provenance.jsonl and the config give",
+                artifact="cost.json",
+                differing_fields=differing,
+            )
 
 
 def _check_evidence_inventory(

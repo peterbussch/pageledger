@@ -16,11 +16,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 from test_image_evidence import image_descriptor
 from test_processing import launch, setup  # noqa: F401  (setup is a fixture)
 
 from pageledger import adapters, runner
-from pageledger.artifacts import json_text
+from pageledger.artifacts import json_text, jsonl_text, yaml_text
 from pageledger.checkpoint import Checkpoint, read_record, write_record
 from pageledger.processing import verify_job
 from pageledger.verify import verify_run
@@ -52,6 +53,11 @@ def _make_legacy(root: Path) -> None:
             del manifest["artifact_sha256"]
             manifest["pageledger_version"] = "0.9.1"
             path.write_text(json_text(manifest), encoding="utf-8")
+        route_path = child / "route-map.yml"
+        if route_path.is_file():
+            route = yaml.safe_load(route_path.read_text(encoding="utf-8"))
+            route["pageledger_version"] = "0.9.1"
+            route_path.write_text(yaml_text(route), encoding="utf-8")
     job = read_record(root / "job.json")
     for stage in job["stages"]:
         stage.pop("manifest_sha256")
@@ -258,7 +264,7 @@ def test_legacy_runs_find_a_changed_value_by_derivation_and_recovery_record(setu
     lines[0] = json.dumps(entry, sort_keys=True)
     with _tampered(child / "quality.jsonl", lambda _: ("\n".join(lines) + "\n").encode()):
         report = verify_run(child, check_external_sources=False)
-    assert _codes(report) == {"recovery_record_mismatch"}
+    assert {"recovery_record_mismatch", "quality_evidence_mismatch"} <= _codes(report)
 
 
 def test_a_run_claiming_010_1_without_artifact_hashes_fails(setup):  # noqa: F811
@@ -268,6 +274,80 @@ def test_a_run_claiming_010_1_without_artifact_hashes_fails(setup):  # noqa: F81
     with _tampered(child / "manifest.json", lambda _: json_text(manifest).encode()):
         report = verify_run(child, check_external_sources=False)
     assert _codes(report) == {"artifact_hash_missing"}
+
+
+def test_a_standalone_run_cannot_be_downgraded_to_legacy_via_manifest(tmp_path):
+    """Stripping artifact_sha256 and lowering or removing manifest.pageledger_version fails."""
+    out = _text_run(tmp_path)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    downgraded = dict(manifest)
+    downgraded.pop("artifact_sha256")
+    downgraded["pageledger_version"] = "0.10.0"
+
+    quality_lines = [
+        json.loads(line)
+        for line in (out / "quality.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    quality_lines[1]["character_count"] += 1  # grade unchanged
+
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(downgraded).encode()),
+        _tampered(out / "quality.jsonl", lambda _: jsonl_text(quality_lines).encode()),
+    ):
+        report = verify_run(out, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert {"artifact_hash_missing", "version_mismatch", "quality_evidence_mismatch"} <= _codes(
+        report
+    )
+
+    unversioned = dict(manifest)
+    unversioned.pop("artifact_sha256")
+    unversioned.pop("pageledger_version")
+    cost = json.loads((out / "cost.json").read_text(encoding="utf-8"))
+    cost["tokens_total"] += 1
+
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(unversioned).encode()),
+        _tampered(out / "cost.json", lambda _: json_text(cost).encode()),
+    ):
+        report = verify_run(out, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert {"artifact_hash_missing", "version_mismatch", "cost_evidence_mismatch"} <= _codes(report)
+
+    # Even if both manifest.json and route-map.yml are rewritten to an older or absent version,
+    # raw-derived quality metrics and cost totals still fail closed.
+    route = yaml.safe_load((out / "route-map.yml").read_text(encoding="utf-8"))
+    downgraded_route = dict(route, pageledger_version="0.10.0")
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(downgraded).encode()),
+        _tampered(out / "route-map.yml", lambda _: yaml_text(downgraded_route).encode()),
+        _tampered(out / "quality.jsonl", lambda _: jsonl_text(quality_lines).encode()),
+    ):
+        report = verify_run(out, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert "quality_evidence_mismatch" in _codes(report)
+
+    unversioned_route = dict(route)
+    unversioned_route.pop("pageledger_version")
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(unversioned).encode()),
+        _tampered(out / "route-map.yml", lambda _: yaml_text(unversioned_route).encode()),
+        _tampered(out / "cost.json", lambda _: json_text(cost).encode()),
+    ):
+        report = verify_run(out, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert "cost_evidence_mismatch" in _codes(report)
+
+    ancient = dict(unversioned, pageledger_version="0.4.0")
+    ancient_route = dict(unversioned_route, pageledger_version="0.4.0")
+    with (
+        _tampered(out / "manifest.json", lambda _: json_text(ancient).encode()),
+        _tampered(out / "route-map.yml", lambda _: yaml_text(ancient_route).encode()),
+        _tampered(out / "cost.json", lambda _: json_text(cost).encode()),
+    ):
+        report = verify_run(out, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert "cost_evidence_mismatch" in _codes(report)
 
 
 # -- 4. Files in evidence/ that no record names ---------------------------------------
@@ -321,6 +401,61 @@ def test_a_hidden_copy_artifact_in_evidence_is_named_not_failed(job):
     report = verify_run(child, check_external_sources=False)
     assert report["status"] == "pass"
     assert "stray_file" in _codes(report, "warnings")
+    assert verify_job(job)["status"] == "pass"
+
+
+def test_a_hidden_directory_in_evidence_fails_and_is_inspected_recursively(job, tmp_path):
+    child = _image_child(job)
+    hidden_dir = child / "evidence" / ".hidden"
+    hidden_dir.mkdir()
+    try:
+        # Even an empty hidden directory fails.
+        report = verify_run(child, check_external_sources=False)
+        assert report["status"] == "fail"
+        assert "evidence_artifact_unreferenced" in _codes(report)
+        assert verify_job(job)["status"] == "fail"
+
+        # An extra file inside a hidden directory is reported.
+        evil = hidden_dir / "evil.txt"
+        evil.write_text("smuggled", encoding="utf-8")
+        report = verify_run(child, check_external_sources=False)
+        assert report["status"] == "fail"
+        assert any(
+            issue["code"] == "evidence_artifact_unreferenced"
+            and issue.get("artifact") == "evidence/.hidden/evil.txt"
+            for issue in report["errors"]
+        )
+        assert verify_job(job)["status"] == "fail"
+        evil.unlink()
+
+        # A hidden file inside a hidden directory is NOT treated as an allowed stray file.
+        secret = hidden_dir / ".secret"
+        secret.write_text("smuggled", encoding="utf-8")
+        report = verify_run(child, check_external_sources=False)
+        assert report["status"] == "fail"
+        assert any(
+            issue["code"] == "evidence_artifact_unreferenced"
+            and issue.get("artifact") == "evidence/.hidden/.secret"
+            for issue in report["errors"]
+        )
+        secret.unlink()
+
+        # A symlink inside a hidden directory fails as evidence_path_invalid.
+        outside = tmp_path / "escape.txt"
+        outside.write_text("outside", encoding="utf-8")
+        link = hidden_dir / "escape_symlink"
+        link.symlink_to(outside)
+        report = verify_run(child, check_external_sources=False)
+        assert report["status"] == "fail"
+        assert any(
+            issue["code"] == "evidence_path_invalid"
+            and issue.get("artifact") == "evidence/.hidden/escape_symlink"
+            for issue in report["errors"]
+        )
+        assert verify_job(job)["status"] == "fail"
+        link.unlink()
+    finally:
+        shutil.rmtree(hidden_dir)
     assert verify_job(job)["status"] == "pass"
 
 
@@ -406,6 +541,85 @@ def test_a_0_8_0_job_and_run_still_verify_and_refuse_appended_bytes(tmp_path):
         assert "artifact_bytes_invalid" in _codes(verify_run(run))
     (child / "manifest.json").unlink()
     assert "manifest.json is missing" in verify_job(job)["error"]
+
+
+def test_legacy_and_current_runs_reject_spurious_or_duplicate_run_log_entries(tmp_path):
+    """A schema-valid run_complete summary or duplicate entry appended to run.log fails."""
+    # 1. Legacy 0.8.0 fixture: appending a schema-valid run_complete line fails.
+    legacy = tmp_path / "run-080"
+    shutil.copytree(RELEASES / "0.8.0" / "run", legacy)
+    assert verify_run(legacy, check_external_sources=False)["status"] == "pass"
+    manifest = json.loads((legacy / "manifest.json").read_text(encoding="utf-8"))
+    summary = manifest["summary"]
+    log_entries = [
+        json.loads(line) for line in (legacy / "run.log").read_text(encoding="utf-8").splitlines()
+    ]
+    spurious_summary = {
+        "schema_version": manifest["schema_version"],
+        "timestamp": "2026-11-11T02:29:25Z",
+        "level": "INFO",
+        "run_id": manifest["run_id"],
+        "execution_mode": manifest["execution_mode"],
+        "status": "run_complete",
+        "pages_total": summary["pages_total"],
+        "pages_extracted": summary["pages_extracted"],
+        "pages_skipped": summary["pages_skipped"],
+        "pages_routed_review": summary["pages_routed_review"],
+    }
+    with _tampered(
+        legacy / "run.log",
+        lambda _: jsonl_text([*log_entries, spurious_summary]).encode(),
+    ):
+        report = verify_run(legacy, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert "run_log_mismatch" in _codes(report)
+
+    # Appending a duplicate extracted line on 0.8.0 also fails.
+    with _tampered(
+        legacy / "run.log",
+        lambda _: jsonl_text([*log_entries, dict(log_entries[0])]).encode(),
+    ):
+        report = verify_run(legacy, check_external_sources=False)
+    assert report["status"] == "fail"
+    assert "run_log_duplicate" in _codes(report)
+
+    # 2. A dry-run (summary-only run.log) rejects a duplicate dry_run_complete line
+    # even when downgraded to legacy shape (no artifact_sha256).
+    source = tmp_path / "doc.txt"
+    source.write_text("only page\n", encoding="utf-8")
+    config = tmp_path / "pageledger.yml"
+    config.write_text(
+        'schema_version: "0.1"\ntaxonomy:\n  page_types:\n    prose:\n'
+        "      default_action: transcribe_text\nrun:\n  adapter: text\n",
+        encoding="utf-8",
+    )
+    dry = tmp_path / "dry-run"
+    runner.run(inputs=[source], config_path=config, out_dir=dry, dry_run=True)
+    assert verify_run(dry)["status"] == "pass"
+    dry_entries = [
+        json.loads(line) for line in (dry / "run.log").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(dry_entries) == 1 and dry_entries[0]["status"] == "dry_run_complete"
+    # Current 0.10.1 run: caught by both artifact_hash_mismatch and run_log_duplicate.
+    with _tampered(dry / "run.log", lambda _: jsonl_text([*dry_entries, dry_entries[0]]).encode()):
+        report = verify_run(dry)
+    assert report["status"] == "fail"
+    assert {"artifact_hash_mismatch", "run_log_duplicate"} <= _codes(report)
+
+    # Legacy-shaped dry run (no artifact_sha256): still caught by run_log_duplicate.
+    dry_manifest = json.loads((dry / "manifest.json").read_text(encoding="utf-8"))
+    dry_manifest.pop("artifact_sha256")
+    dry_manifest["pageledger_version"] = "0.10.0"
+    dry_route = yaml.safe_load((dry / "route-map.yml").read_text(encoding="utf-8"))
+    dry_route["pageledger_version"] = "0.10.0"
+    with (
+        _tampered(dry / "manifest.json", lambda _: json_text(dry_manifest).encode()),
+        _tampered(dry / "route-map.yml", lambda _: yaml_text(dry_route).encode()),
+        _tampered(dry / "run.log", lambda _: jsonl_text([*dry_entries, dry_entries[0]]).encode()),
+    ):
+        report = verify_run(dry)
+    assert report["status"] == "fail"
+    assert "run_log_duplicate" in _codes(report)
 
 
 def _text_run(tmp_path: Path) -> Path:

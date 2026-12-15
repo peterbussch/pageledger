@@ -23,24 +23,43 @@ verify unchanged.
   releases, and a 65-stage job written by 0.9.1, already are.
 - A changed byte inside `cost.json` or `quality.jsonl` could verify. From
   0.10.1 the run manifest records `artifact_sha256`, the hash of each file
-  artifact, which `align` and `replay` record again. In runs without it,
-  `verify` builds `cost.json` again from the provenance and config
-  (`cost_evidence_mismatch`), and in a resumable run binds each provenance and
-  quality line to its page's recovery record (`recovery_record_mismatch`).
+  artifact, which `align` and `replay` record again. `verify` checks
+  `pageledger_version` agreement between `manifest.json` and `route-map.yml`,
+  requires `artifact_sha256` whenever either or `alignment` names 0.10.1 or
+  later, and fails closed on derived mismatches when `pageledger_version` is
+  omitted. In runs without `artifact_sha256`, `verify` builds `cost.json`
+  again from the provenance and config (`cost_evidence_mismatch`), derives
+  text-bound quality metrics (`character_count`, `word_count`, `text_quality`,
+  `output_integrity`, and `embedded_text_comparison` arithmetic) from each
+  verified raw page (`quality_evidence_mismatch`), and in a resumable run
+  binds each provenance and quality line to its page's recovery record
+  (`recovery_record_mismatch`).
 - A file added to `evidence/` verified. Each file there must be an image a
   record names (`evidence_artifact_unreferenced`); a symbolic link fails
-  (`evidence_path_invalid`). Interrupted stage runs refuse such files too.
+  (`evidence_path_invalid`). Hidden directories under `evidence/` fail and are
+  entered so symlinks or extra files inside them are caught too. Interrupted
+  stage runs refuse such files too.
+- A duplicate or spurious `run.log` entry (such as a `run_complete` summary
+  appended to a legacy run with extracted pages, or a second summary line)
+  could verify. `verify` now checks `run.log` status vocabulary, per-page
+  uniqueness, and at-most-one summary coherence across all run versions.
 
 ### Limits
 
-- In a run without recovery records and without `artifact_sha256` (a
-  standalone run written before 0.10.1), a changed quality signal that leaves
-  the page's grade unchanged is still not found: signals are not derived again
-  without the source PDF.
+- In an unanchored standalone run (no `job.json` or external SHA-256 pinning
+  `manifest.json`), rewriting both `manifest.json` and `route-map.yml`
+  consistently is equivalent to rewriting the root manifest itself: an
+  attacker who can edit both can either recompute `artifact_sha256` or
+  downgrade both versions. In a run without recovery records and without
+  `artifact_sha256`, only quality fields not derivable from the raw reading
+  alone (`embedded_character_count` paired with consistent delta/ratio, and
+  `confidence_detail`) remain unanchored without the source PDF or an external
+  manifest hash.
 - A failed request leaves no record of the image it sent, and adapters choose
   their own file names. So in a run with a failed request, or a page whose
   outcome is unknown, an added JPEG directly in `evidence/` is still accepted.
-- Hidden files in `evidence/`, such as exFAT `._` copies, are named in a
+- Hidden regular non-symlink files directly in `evidence/` (outside hidden
+  directories), such as `.DS_Store` or exFAT `._` copies, are named in a
   `stray_file` warning, as in `raw/` and `normalized/`, and do not fail.
 
 ## 0.10.0 - 2026-12-14

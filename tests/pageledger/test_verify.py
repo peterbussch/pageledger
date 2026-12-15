@@ -1447,6 +1447,9 @@ def test_verify_run_warns_on_incomplete_legacy_provenance(tmp_path):
     manifest = json.loads((out_dir / "manifest.json").read_text())
     manifest.pop("pageledger_version")
     (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    route = yaml.safe_load((out_dir / "route-map.yml").read_text(encoding="utf-8"))
+    route.pop("pageledger_version", None)
+    (out_dir / "route-map.yml").write_text(yaml.safe_dump(route), encoding="utf-8")
 
     _seal(out_dir)
 
@@ -1661,6 +1664,9 @@ def test_an_older_run_whose_rules_differ_gets_a_warning_not_a_failure(tmp_path):
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     manifest["pageledger_version"] = "0.8.0"
     (run / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    route = yaml.safe_load((run / "route-map.yml").read_text(encoding="utf-8"))
+    route["pageledger_version"] = "0.8.0"
+    (run / "route-map.yml").write_text(yaml.safe_dump(route), encoding="utf-8")
     _seal(run)
 
     report = verify_run(run)
