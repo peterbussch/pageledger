@@ -1794,6 +1794,7 @@ def test_bundle_rejects_forbidden_key_in_config_option_mapping(
 def test_bundle_positive_raw_log_citation_and_ordinary_option_values_are_not_scanned(
     tmp_path: Path,
 ) -> None:
+    from pageledger.artifacts import json_text, jsonl_text
     from pageledger.replay import bundle_run, validate_bundle
 
     config = MINIMAL_CONFIG.replace(
@@ -1806,12 +1807,10 @@ def test_bundle_positive_raw_log_citation_and_ordinary_option_values_are_not_sca
     bundle_dir = tmp_path / "bundle"
     bundle_run(run_dir, bundle_dir)
     run_log = bundle_dir / "baseline" / "run.log"
-    log_lines = []
-    for line in run_log.read_text(encoding="utf-8").splitlines():
-        entry = json.loads(line)
+    entries = [json.loads(line) for line in run_log.read_text(encoding="utf-8").splitlines()]
+    for entry in entries:
         entry["error"] = "raw/log/citation token"
-        log_lines.append(json.dumps(entry))
-    run_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    run_log.write_text(jsonl_text(entries), encoding="utf-8")
     _refresh_bundle_inventory(bundle_dir)
     bundle = json.loads((bundle_dir / "bundle.json").read_text(encoding="utf-8"))
     options = {"mode": "ordinary token value", "max_tokens": 10}
@@ -1819,9 +1818,8 @@ def test_bundle_positive_raw_log_citation_and_ordinary_option_values_are_not_sca
     manifest_path = bundle_dir / "baseline" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["extractors"][0]["options"] = options
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    manifest["artifact_sha256"]["run_log"] = hashlib.sha256(run_log.read_bytes()).hexdigest()
+    manifest_path.write_text(json_text(manifest), encoding="utf-8")
     (bundle_dir / "bundle.json").write_text(
         json.dumps(bundle, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

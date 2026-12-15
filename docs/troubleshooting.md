@@ -276,7 +276,7 @@ source is now rather than a fault in the record:
 | `carrier_not_reproduced` | The PDF PageLedger builds from page images came out differently, which means another PageLedger version wrote it; the images match. |
 | `iiif_snapshot_incomplete`, `iiif_record_changed`, `iiif_snapshot_grown` | The IIIF snapshot was incomplete when read, its fetch record has changed since, or a later `fetch --resume` added images; see [process the snapshot](iiif.md#process-the-snapshot). |
 
-| `stray_file` | For a run: a hidden file under `raw/` or `normalized/`, such as the `.DS_Store` or `._*` files Finder or a copy to an exFAT drive leaves. It is ignored. |
+| `stray_file` | For a run: a hidden file under `raw/`, `normalized/` or `evidence/`, such as the `.DS_Store` or `._*` files Finder or a copy to an exFAT drive leaves. It is ignored. |
 | `source_unreadable` | The source is there but could not be read (for example, no permission). |
 | `derived_evidence_differs` | For a run written by an older PageLedger: a normalized page, grade or queue worked out again by today's rules differs from what that version recorded. The file and version are named. |
 

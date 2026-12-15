@@ -8,7 +8,7 @@ is the durable pointer to every other artifact in the run directory.
 ```json
 {
   "schema_version": "0.1",
-  "pageledger_version": "0.10.0",
+  "pageledger_version": "0.10.1",
   "run_id": "run-20260619T193000000000Z",
   "parent_run_id": null,
   "run_depth": 0,
@@ -96,6 +96,7 @@ is the durable pointer to every other artifact in the run directory.
 | `extractors` | array | Extractor adapters and model/version metadata. Current writers may add an optional `reproducibility_profile` containing the profile envelope and `profile_sha256`; it is path-free and omitted when an adapter has no hook. See [the reproducibility profile](#the-reproducibility-profile). |
 | `dataset_citation` | object or null | Optional user-provided source citation for the input collection. |
 | `artifacts` | object | Relative paths to route, raw, normalized, audit, and provenance artifacts. |
+| `artifact_sha256` | object | From 0.10.1. The SHA-256 of each declared file artifact, keyed as in `artifacts`, except `config_snapshot`, which `config.sha256` binds. Files under `raw/` and `normalized/` are bound by provenance and by alignment. `align` and `replay` record it again when they rewrite the run. `verify` requires it in a run written or aligned by 0.10.1 or later (`artifact_hash_missing`) and compares every hash it holds (`artifact_hash_mismatch`). |
 | `summary` | object | Counts and cost summary for quick inspection. |
 | `alignment` | object | Optional. Present only after `pageledger align` re-derived the run's normalized/grade artifacts: `aligned_at`, `schema_source` (`config_snapshot` or the external schema path, snapshotted as `align-schema-snapshot.yml`), `schema_sha256`, `pageledger_version`. |
 | `routing` | object | Optional. Present when `--routes` supplied a reviewed map: `source_path`, `sha256`, and the source map's `source_run_id`. |
@@ -423,6 +424,16 @@ canonical signal that PageLedger finished writing every artifact it points to;
   or a crash leaves the previous file or none, never a truncated one. A failed
   write stops the run with the operating system's error, for example
   `No space left on device`.
+- **Each file is exactly what PageLedger writes for its values.** Every JSON,
+  JSONL and YAML artifact, normalized page and recovery record is written
+  deterministically, so `verify` re-encodes what it read and fails a file with
+  any other bytes (`artifact_bytes_invalid`): added whitespace, a comment, a
+  second YAML document or a blank JSONL line. This holds for runs of every
+  version. From 0.10.1, `artifact_sha256` also binds each file's values.
+- **cost.json is derived.** `verify` builds it again from the provenance lines
+  and the config snapshot and fails a run written by 0.5 or later whose
+  `cost.json` differs (`cost_evidence_mismatch`). Only budget `alerts` are taken
+  as recorded.
 - **Output directory is empty-or-new before extraction starts.** The runner
   rejects non-empty directories at preflight, so a partial run never contaminates
   a prior run's artifacts.

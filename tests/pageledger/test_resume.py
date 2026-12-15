@@ -638,6 +638,7 @@ def test_a_cut_short_temporary_is_cleared_on_resume(job):
 
 
 def test_a_checkpoint_its_schema_rejects_is_refused(job):
+    from pageledger.artifacts import json_text
     from pageledger.checkpoint import digest
 
     _interrupted(job)
@@ -645,7 +646,7 @@ def test_a_checkpoint_its_schema_rejects_is_refused(job):
     envelope = json.loads(path.read_text(encoding="utf-8"))
     envelope["payload"]["log_level"] = "LOUD"
     envelope["sha256"] = digest(envelope["payload"])
-    path.write_text(json.dumps(envelope), encoding="utf-8")
+    path.write_text(json_text(envelope), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid recovery job identity"):
         runner.resume(job[2])
 

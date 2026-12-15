@@ -26,7 +26,7 @@ from typing import Any, cast
 import yaml
 
 from ._version import __version__
-from .artifacts import ARTIFACT_PATHS
+from .artifacts import ARTIFACT_PATHS, artifact_digests, json_text
 
 PROFILE_VERSION = "0.1"
 _MATERIAL_KINDS = {"binary", "package", "model", "asset"}
@@ -873,6 +873,9 @@ def _replay_bundle_in_process(
             "outcome": outcome,
         }
     )
+    updated_manifest["artifact_sha256"] = artifact_digests(
+        {key: requested_out / relative for key, relative in artifacts.items()}
+    )
     _atomic_write_json(requested_out / "manifest.json", updated_manifest)
     if verify_run(requested_out).get("status") != "pass":
         raise ReplayError("replay_verification_failed", "Final replay evidence does not verify")
@@ -1085,10 +1088,7 @@ def _read_worker_response(
 
 def _atomic_write_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex}")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    temporary.write_text(json_text(value), encoding="utf-8")
     os.replace(temporary, path)
 
 

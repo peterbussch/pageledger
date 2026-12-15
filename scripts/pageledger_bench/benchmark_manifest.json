@@ -7,7 +7,7 @@
       "comparison": "derive_with_pageledger.artifacts.render_audit_markdown"
     },
     "cost.json": ["/run_id", "/usage/extraction_seconds"],
-    "manifest.json": ["/completed_at", "/config/source_paths/0", "/inputs/0/path", "/run_id", "/started_at"],
+    "manifest.json": ["/artifact_sha256", "/completed_at", "/config/source_paths/0", "/inputs/0/path", "/run_id", "/started_at"],
     "normalized/*.json": ["/run_id"],
     "provenance.jsonl": ["/*/extraction_seconds", "/*/run_id", "/*/source/path", "/*/timestamp"],
     "quality.jsonl": [],
@@ -44,7 +44,7 @@
   "schema_sha256": {
     "audit.schema.json": "4f18182140c5aee9eb4d40e0fd7d49df25e5dfdd5c3c426041c1fed520521848",
     "cost.schema.json": "cd3a1a9d4c468fc397b8ae494c8497ba966df34d05f2a32e7153d4494f55d69e",
-    "manifest.schema.json": "c9a071aeebffa86e7244f75b1ad875588b9594a82da80e1a5f5ac14042cbe620",
+    "manifest.schema.json": "468856d0f79ec52bd7365920bf9c74cf82cd1db0c924213d7ecbcaeaef32db77",
     "normalized-page.schema.json": "7d0a89882a2347c86e1c03b1a7d4a27015bcf5aac91db408f0d75c7d9c6d9483",
     "provenance-line.schema.json": "2b30b7431314de2b697861aade657b47f95353b86d4e8f775980a579c8c019e9",
     "quality-line.schema.json": "10e00f5f595a0d5ea0d2458e942bbeb143f0719bd6092c36decbcc8b67412dfd",

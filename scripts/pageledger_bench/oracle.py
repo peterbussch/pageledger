@@ -64,6 +64,8 @@ _SENTINELS = {
     "source": "<source-path>",
     "config": "<config-path>",
     "extraction": "<extraction-seconds>",
+    # Hashes of files that hold the drift above; each run's own verify checks them.
+    "artifact_hashes": "<artifact-hashes>",
 }
 
 
@@ -1460,6 +1462,8 @@ def _replace_pointer(value: Any, parts: list[str], replacement: str) -> None:
 
 
 def _sentinel_for(pointer: str) -> str:
+    if pointer == "/artifact_sha256":
+        return _SENTINELS["artifact_hashes"]
     if "extraction_seconds" in pointer:
         return _SENTINELS["extraction"]
     if pointer.endswith("/run_id") or pointer.endswith("/parent_run_id"):

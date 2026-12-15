@@ -5,6 +5,15 @@ image model. PageLedger retains that JPEG in the job and verifies its hash and
 source-page binding. Older runs without image evidence remain readable. See
 the [image evidence schema](../schemas/image-evidence.schema.json).
 
+From 0.10.1, `verify` also accounts for every file under a run's `evidence/`.
+Each must be an image some provenance line names. A failed request leaves no
+record of the image it sent, and an adapter chooses its own file names, so in a
+run where `run.log` records a failed request, a JPEG file directly in
+`evidence/` is accepted too. Any other file fails with
+`evidence_artifact_unreferenced`, and a
+symbolic link with `evidence_path_invalid`. A hidden file, such as the `._`
+copies an exFAT drive leaves, is named in a `stray_file` warning.
+
 | Field | Meaning |
 |---|---|
 | `schema_version`, `kind` | Exactly `0.1`, `page_image` |

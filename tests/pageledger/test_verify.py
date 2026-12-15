@@ -37,6 +37,33 @@ def _codes(report: dict, kind: str) -> set[str]:
     return {issue["code"] for issue in report[kind]}
 
 
+def _seal(out_dir: Path) -> None:
+    """Write an edited run again as PageLedger writes one: each file in its written form,
+    each artifact hash made again. Verify cannot tell this rewrite from a run written so,
+    which is what tests of a run that differs in its values, not its bytes, need."""
+    from pageledger.artifacts import artifact_digests, json_text, jsonl_text, yaml_text
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    files = [out_dir / relative for relative in manifest["artifacts"].values()]
+    files += sorted((out_dir / "normalized").glob("*.json"))
+    for path in files:
+        if not path.is_file() or path.name == "config-snapshot.yml":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            path.write_text(json_text(json.loads(text)), encoding="utf-8")
+        elif path.suffix in {".jsonl", ".log"}:
+            entries = [json.loads(line) for line in text.splitlines() if line.strip()]
+            path.write_text(jsonl_text(entries), encoding="utf-8")
+        elif path.suffix == ".yml":
+            path.write_text(yaml_text(yaml.safe_load(text)), encoding="utf-8")
+    if "artifact_sha256" in manifest:
+        manifest["artifact_sha256"] = artifact_digests(
+            {key: out_dir / relative for key, relative in manifest["artifacts"].items()}
+        )
+    (out_dir / "manifest.json").write_text(json_text(manifest), encoding="utf-8")
+
+
 @pytest.mark.parametrize("artifact", ["route-map.yml", "run.log"])
 def test_verify_run_reports_malformed_action_or_log_status(tmp_path, artifact):
     from pageledger.verify import verify_run
@@ -190,6 +217,8 @@ def test_verify_run_accepts_reordered_manifest_extractor_lists(tmp_path: Path) -
     extractor["capabilities"] = list(reversed(extractor["capabilities"]))
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
+    _seal(run_dir)
+
     report = verify_run(run_dir)
 
     assert report["status"] == "pass"
@@ -240,6 +269,8 @@ def test_verify_run_accepts_manifest_extractor_membership_variants(
     first["extractor"]["adapter_version"] = "2.0"
     lines[0] = json.dumps(first)
     provenance_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    _seal(run_dir)
 
     report = verify_run(run_dir)
 
@@ -445,6 +476,8 @@ def test_verify_run_accepts_replay_comparison_with_missing_baseline_evidence(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["outcome"] = "deterministic_mismatch"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    _seal(replay_dir)
 
     report = verify_run(replay_dir)
 
@@ -1415,6 +1448,8 @@ def test_verify_run_warns_on_incomplete_legacy_provenance(tmp_path):
     manifest.pop("pageledger_version")
     (out_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
+    _seal(out_dir)
+
     report = verify_run(out_dir)
 
     assert report["status"] == "pass"
@@ -1626,6 +1661,8 @@ def test_an_older_run_whose_rules_differ_gets_a_warning_not_a_failure(tmp_path):
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     manifest["pageledger_version"] = "0.8.0"
     (run / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _seal(run)
+
     report = verify_run(run)
     assert report["status"] == "pass"
     [warning] = [w for w in report["warnings"] if w["code"] == "derived_evidence_differs"]

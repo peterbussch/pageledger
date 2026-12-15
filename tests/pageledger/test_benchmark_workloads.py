@@ -255,6 +255,7 @@ def test_manifest_protects_exact_contracts_and_bounds_the_future_run() -> None:
         },
         "cost.json": ["/run_id", "/usage/extraction_seconds"],
         "manifest.json": [
+            "/artifact_sha256",
             "/completed_at",
             "/config/source_paths/0",
             "/inputs/0/path",

@@ -20,15 +20,25 @@ import yaml
 
 from .aligner import ALIGNABLE_FORMATS, align_page, load_schema_spec
 from .artifacts import (
+    ARTIFACT_DIRECTORIES,
     ARTIFACT_PATHS,
     _safe_resolve,
     build_rerun_manifest,
+    json_text,
+    jsonl_text,
     reads_spread_cuts,
     render_audit_markdown,
+    yaml_text,
 )
+from .budget import _build_cost_report, _round_cost
 from .config import PageLedgerConfig
 from .grading import grade_page
-from .image_evidence import jpeg_dimensions, read_image_artifact
+from .image_evidence import (
+    evidence_artifacts,
+    jpeg_dimensions,
+    read_image_artifact,
+    unaccounted_evidence,
+)
 from .image_source import (
     KIND,
     carrier_sha256,
@@ -145,6 +155,22 @@ def _parallel_image_metadata(
 _NORMALIZED_RULES_SINCE = (0, 9, 0)  # numbers are read only where separators group thousands
 _GRADE_RULES_SINCE = (0, 3, 0)
 _QUEUE_RULES_SINCE = (0, 6, 0)  # model readings join the review queue
+_COST_RULES_SINCE = (0, 5, 0)
+# The first PageLedger that records the hash of every artifact in its manifest.
+_ARTIFACT_HASHES_SINCE = (0, 10, 1)
+# What grading adds to a quality line after the page's recovery record holds it.
+_GRADE_FIELDS = frozenset({"grade", "grade_basis", "grade_detail"})
+# The exact text PageLedger writes for each parsed artifact; see artifacts.py.
+_WRITTEN_FORMS = {
+    "audit": json_text,
+    "cost": json_text,
+    "replay": json_text,
+    "provenance": jsonl_text,
+    "quality": jsonl_text,
+    "run_log": jsonl_text,
+    "route_map": yaml_text,
+    "rerun_manifest": yaml_text,
+}
 # Errors from deriving evidence out of a run's own files, which may be hostile.
 _DERIVATION_ERRORS = (
     ArithmeticError,
@@ -245,7 +271,8 @@ def verify_run(
             _add(errors, "manifest_missing", "No manifest.json found", artifact="manifest.json")
         return _report(root, errors, warnings, counts)
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        manifest = json.loads(manifest_text)
         if not isinstance(manifest, dict):
             raise ValueError("top level must be a mapping")
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -256,6 +283,7 @@ def verify_run(
             artifact="manifest.json",
         )
         return _report(root, errors, warnings, counts)
+    _check_written_form("manifest.json", manifest_text, manifest, json_text, errors)
 
     run_id = manifest.get("run_id")
     schema_version = manifest.get("schema_version")
@@ -346,6 +374,14 @@ def verify_run(
             continue
         try:
             loaded[key] = _load_artifact(key, path)
+            if key in _WRITTEN_FORMS:
+                _check_written_form(
+                    relative,
+                    path.read_text(encoding="utf-8"),
+                    loaded[key],
+                    _WRITTEN_FORMS[key],
+                    errors,
+                )
         except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
             _add(
                 errors,
@@ -366,6 +402,8 @@ def verify_run(
                 f"Replay artifact cannot be loaded: {exc}",
                 artifact=relative,
             )
+
+    _check_artifact_hashes(manifest, declarations, paths, errors)
 
     snapshot = loaded.get("config_snapshot")
     if "normalized_dir" in absent and (
@@ -666,6 +704,7 @@ def verify_run(
             provenance_only=sorted(set(provenance) - set(quality)),
             quality_only=sorted(set(quality) - set(provenance)),
         )
+    _check_recovery_records(root, provenance, quality, errors)
 
     # Every run that records its PageLedger version records each page's source and route.
     versioned = isinstance(manifest.get("pageledger_version"), str)
@@ -1033,6 +1072,8 @@ def verify_run(
     cost = loaded.get("cost")
     if isinstance(cost, dict):
         _check_identity(cost, run_id, schema_version, errors, paths["cost"].name)
+        if isinstance(config, dict):
+            _check_cost_derived(manifest, config, provenance, cost, errors, warnings)
         extracted = sum(
             entry.get("usage", {}).get("pages", 0)
             for entry in provenance.values()
@@ -1109,6 +1150,13 @@ def verify_run(
                 expected=summary["pages_not_attempted"],
                 actual=len(not_attempted),
             )
+    _check_evidence_inventory(
+        root,
+        provenance,
+        log_entries if isinstance(log_entries, list) else [],
+        errors,
+        warnings,
+    )
     _check_replay_linkage(manifest, declarations, loaded, provenance, manifest_identities, errors)
 
     return _report(root, errors, warnings, counts)
@@ -1140,22 +1188,9 @@ def _check_derived(
         else manifest.get("pageledger_version")
     )
     written = _version(writer)
-    written_by = (
-        f"PageLedger {writer}"
-        if isinstance(writer, str)
-        else "a PageLedger that did not record its version"
-    )
 
     def differs(since: tuple[int, ...], code: str, message: str, **details: Any) -> None:
-        if written is not None and written >= since:
-            _add(errors, code, message, **details)
-        else:
-            _add(
-                warnings,
-                "derived_evidence_differs",
-                f"{message}; the run was written by {written_by}, whose rules may differ",
-                **details,
-            )
+        _differs(writer, since, errors, warnings, code, message, **details)
 
     try:
         configuration = PageLedgerConfig(
@@ -1337,6 +1372,333 @@ def _check_derived(
                 f"audit.json's {name} is not the one the route map, the grades in "
                 f"quality.jsonl and the config give",
                 artifact="audit.json",
+            )
+
+
+def _differs(
+    writer: Any,
+    since: tuple[int, ...],
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+    code: str,
+    message: str,
+    **details: Any,
+) -> None:
+    """Report evidence that differs from what verify derives: an error for a run whose
+    writer shares this verifier's rules, a warning for an older one."""
+    written = _version(writer)
+    if written is not None and written >= since:
+        _add(errors, code, message, **details)
+        return
+    written_by = (
+        f"PageLedger {writer}"
+        if isinstance(writer, str)
+        else "a PageLedger that did not record its version"
+    )
+    _add(
+        warnings,
+        "derived_evidence_differs",
+        f"{message}; the run was written by {written_by}, whose rules may differ",
+        **details,
+    )
+
+
+def _check_written_form(
+    artifact: str,
+    text: str,
+    value: Any,
+    encode: Any,
+    errors: list[dict[str, Any]],
+) -> None:
+    """A ledger file holds exactly the bytes PageLedger writes for the values in it.
+
+    Every writer is deterministic, so whitespace, comments, a second document or
+    anything else added around or between the values is found here, in runs of
+    every version, while a changed value is left to the hash and relation checks.
+    """
+    try:
+        expected = encode(value)
+    except (TypeError, ValueError, RecursionError, yaml.YAMLError):
+        expected = None
+    if text != expected:
+        _add(
+            errors,
+            "artifact_bytes_invalid",
+            f"{artifact} is not byte for byte what PageLedger writes for the values it "
+            "holds: bytes were added, removed or changed around them",
+            artifact=artifact,
+        )
+
+
+def _check_artifact_hashes(
+    manifest: dict[str, Any],
+    declarations: dict[str, Any],
+    paths: dict[str, Path],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Compare each declared file artifact with the SHA-256 its manifest records.
+
+    Runs written before 0.10.1 record none; their files are held by the byte-form,
+    relation and derivation checks instead.
+    """
+    recorded = manifest.get("artifact_sha256")
+    if recorded is None:
+        writers = [manifest.get("pageledger_version")]
+        alignment = manifest.get("alignment")
+        if isinstance(alignment, dict):
+            writers.append(alignment.get("pageledger_version"))
+        if any((_version(writer) or (0,)) >= _ARTIFACT_HASHES_SINCE for writer in writers):
+            _add(
+                errors,
+                "artifact_hash_missing",
+                "manifest.json records no artifact_sha256, which every run written by "
+                "PageLedger 0.10.1 or later has",
+                artifact="manifest.json",
+            )
+        return
+    if not isinstance(recorded, dict):
+        _add(
+            errors,
+            "manifest_structure_invalid",
+            "Manifest artifact_sha256 must be a mapping",
+            artifact="manifest.json",
+        )
+        return
+    hashed = {
+        key for key in declarations if key not in ARTIFACT_DIRECTORIES and key != "config_snapshot"
+    }
+    for key in sorted(hashed | set(recorded)):
+        relative = declarations.get(key)
+        artifact = relative if isinstance(relative, str) else str(key)
+        if key not in hashed:
+            _add(
+                errors,
+                "artifact_hash_mismatch",
+                f"manifest.json records a hash for {key}, which is not a declared file artifact",
+                artifact="manifest.json",
+            )
+            continue
+        path = paths.get(key)
+        if path is None or not path.is_file():
+            continue  # reported as an invalid or missing artifact
+        expected = recorded.get(key)
+        actual = _sha256(path)
+        if expected != actual:
+            _add(
+                errors,
+                "artifact_hash_mismatch",
+                f"{artifact} differs from the SHA-256 manifest.json records for it",
+                artifact=artifact,
+                expected=expected,
+                actual=actual,
+            )
+
+
+def _check_recovery_records(
+    root: Path,
+    provenance: dict[str, dict[str, Any]],
+    quality: dict[str, dict[str, Any]],
+    errors: list[dict[str, Any]],
+) -> None:
+    """In a resumable run, bind each provenance and quality line to its page's record.
+
+    Each completed page's recovery record holds, under its own SHA-256 envelope, the
+    provenance and quality lines the run wrote for it. Grading later adds the grade
+    fields, and a text found on many pages its warning; the grades are derived again
+    in ``_check_derived``. So any other change to either line is found, in runs of
+    every version that wrote recovery records.
+    """
+    from .checkpoint import read_record
+
+    pages_dir = root / ".checkpoint" / "pages"
+    if not (root / "checkpoint.json").exists() and not pages_dir.exists():
+        return
+    records: dict[str, dict[str, Any]] = {}
+    try:
+        read_record(root / "checkpoint.json")
+        if pages_dir.is_symlink() or not pages_dir.is_dir():
+            raise ValueError("Recovery page records are missing or unsafe")
+        for path in sorted(pages_dir.iterdir()):
+            if not path.name.startswith("."):
+                records[path.stem] = read_record(path)
+    except (OSError, ValueError) as exc:
+        _add(errors, "checkpoint_invalid", str(exc), artifact="checkpoint.json")
+        return
+    for page_id, entry in provenance.items():
+        record = records.get(page_id)
+        completion = record.get("completion") if isinstance(record, dict) else None
+        if not isinstance(completion, dict) or not isinstance(completion.get("quality"), dict):
+            _add(
+                errors,
+                "recovery_record_mismatch",
+                f"{page_id} has provenance but no completed recovery record",
+                artifact=".checkpoint/pages",
+                page_id=page_id,
+            )
+            continue
+        if completion.get("provenance") != entry:
+            _add(
+                errors,
+                "recovery_record_mismatch",
+                f"provenance.jsonl differs from the recovery record of {page_id}",
+                artifact="provenance.jsonl",
+                page_id=page_id,
+            )
+        line = quality.get(page_id)
+        if line is None:
+            continue
+        written = completion["quality"]
+        ungraded = {key: value for key, value in line.items() if key not in _GRADE_FIELDS}
+        kept = written.get("warnings")
+        if isinstance(kept, list) and ungraded.get("warnings") == [*kept, "repeated_page_text"]:
+            ungraded["warnings"] = kept
+        if ungraded != written:
+            _add(
+                errors,
+                "recovery_record_mismatch",
+                f"quality.jsonl differs from the recovery record of {page_id}",
+                artifact="quality.jsonl",
+                page_id=page_id,
+            )
+
+
+def _check_cost_derived(
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    provenance: dict[str, dict[str, Any]],
+    cost: dict[str, Any],
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """Build cost.json again from the run's provenance and config, as the run did.
+
+    Every total in it is a sum over provenance lines, priced by the config snapshot;
+    only the budget alerts, stamped as the run crossed each threshold, are taken as
+    recorded.
+    """
+    entries = list(provenance.values())
+    try:
+        usage_entries = [entry["usage"] for entry in entries]
+        seconds = [
+            entry["extraction_seconds"]
+            for entry in entries
+            if entry.get("extraction_seconds") is not None
+        ]
+        tokens_total = sum(
+            usage["tokens"] for usage in usage_entries if isinstance(usage.get("tokens"), int)
+        )
+        estimated, partial, bases = 0.0, False, set()
+        for entry in entries:
+            page_cost = entry["cost"]["usd"]
+            if page_cost is None:
+                partial = True
+            else:
+                bases.add(entry["cost"]["basis"])
+                estimated = _round_cost(estimated + page_cost)
+        expected = _build_cost_report(
+            schema_version=str(manifest.get("schema_version")),
+            run_id=str(manifest.get("run_id")),
+            execution_mode=str(manifest.get("execution_mode")),
+            config=PageLedgerConfig(
+                schema_version=str(manifest.get("schema_version")), data=config
+            ),
+            pages_extracted=sum(int(usage["pages"]) for usage in usage_entries),
+            tokens_total=tokens_total,
+            usage_entries=usage_entries,
+            estimated_cost_usd=estimated,
+            cost_is_partial=partial,
+            cost_bases=bases,
+            extraction_seconds_values=seconds,
+            provenance_entries=entries,
+            budget_alerts=cost.get("alerts"),
+        )
+    except _DERIVATION_ERRORS as exc:
+        _differs(
+            manifest.get("pageledger_version"),
+            _COST_RULES_SINCE,
+            errors,
+            warnings,
+            "cost_evidence_mismatch",
+            f"cost.json cannot be derived from provenance.jsonl and the config: {exc}",
+            artifact="cost.json",
+        )
+        return
+    absent = object()  # a key that is missing differs from one recorded as null
+    differing = sorted(
+        key
+        for key in expected.keys() | cost.keys()
+        if expected.get(key, absent) != cost.get(key, absent)
+    )
+    if differing:
+        _differs(
+            manifest.get("pageledger_version"),
+            _COST_RULES_SINCE,
+            errors,
+            warnings,
+            "cost_evidence_mismatch",
+            "cost.json is not the report that provenance.jsonl and the config give",
+            artifact="cost.json",
+            differing_fields=differing,
+        )
+
+
+def _check_evidence_inventory(
+    root: Path,
+    provenance: dict[str, dict[str, Any]],
+    log_entries: list[Any],
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> None:
+    """Every file under evidence/ is an image some page's record accounts for.
+
+    Provenance names the images of each read page. A run that keeps no recovery
+    records keeps no descriptor for a failed request, so the image sent for a page
+    its log records as failed is accounted for by its name alone.
+    """
+    named = {
+        artifact
+        for entry in provenance.values()
+        for artifact in evidence_artifacts(entry.get("input_evidence"))
+    }
+    failed = {
+        entry["page_id"]
+        for entry in log_entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("status"), str)
+        and entry["status"] in {"failed", "invalid_result"}
+        and isinstance(entry.get("page_id"), str)
+    }
+    try:
+        found = unaccounted_evidence(root, named, failed)
+    except OSError as exc:
+        _add(
+            errors,
+            "evidence_path_invalid",
+            f"evidence/ cannot be read: {exc.strerror or exc}",
+            artifact="evidence",
+        )
+        return
+    for relative, why in found:
+        if why == "hidden":
+            _add(
+                warnings,
+                "stray_file",
+                f"{relative} is a hidden file PageLedger did not write; it is ignored",
+                artifact=relative,
+            )
+        elif why == "symlink":
+            _add(
+                errors,
+                "evidence_path_invalid",
+                f"{relative} is a symbolic link; retained evidence must be regular files",
+                artifact=relative,
+            )
+        else:
+            _add(
+                errors,
+                "evidence_artifact_unreferenced",
+                f"{relative} is in evidence/, but no record of this run names it",
+                artifact=relative,
             )
 
 
@@ -2260,7 +2622,8 @@ def _check_normalized(
             continue
         counts["normalized_pages"] += 1
         try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            entry = json.loads(text)
             if not isinstance(entry, dict):
                 raise ValueError("top level must be a mapping")
         except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -2271,6 +2634,7 @@ def _check_normalized(
                 artifact=str(path.relative_to(root)),
             )
             continue
+        _check_written_form(str(path.relative_to(root)), text, entry, json_text, errors)
         page_id = entry.get("page_id")
         if not isinstance(page_id, str) or not page_id:
             _add(

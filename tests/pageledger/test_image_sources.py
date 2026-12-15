@@ -15,6 +15,7 @@ import jsonschema
 import pytest
 import yaml
 from test_image_evidence import image_descriptor
+from test_verify import _seal
 from test_vision_adapter import endpoint  # noqa: F401 (the fake vision endpoint fixture)
 
 from pageledger import image_source, runner
@@ -709,12 +710,14 @@ def test_verify_run_rejects_page_image_records_that_disagree(scans, stub, tmp_pa
     run(inputs=[scans], config_path=config(tmp_path), out_dir=out, dry_run=False)
     provenance = (out / "provenance.jsonl").read_text()
     (out / "provenance.jsonl").write_text(provenance.replace('"page-2.png"', '"page-9.png"', 1))
+    _seal(out)
     codes = [error["code"] for error in verify_run(out, check_external_sources=False)["errors"]]
     assert codes == ["source_identity_mismatch"]
     (out / "provenance.jsonl").write_text(provenance)
     manifest = json.loads((out / "manifest.json").read_text())
     manifest["inputs"][0]["images"][0]["bytes"] += 1
     (out / "manifest.json").write_text(json.dumps(manifest))
+    _seal(out)
     errors = verify_run(out, check_external_sources=False)["errors"]
     assert "source_identity_mismatch" in [error["code"] for error in errors]
 

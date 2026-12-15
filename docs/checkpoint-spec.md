@@ -52,8 +52,10 @@ Each record is a JSON envelope:
 ```
 
 The digest uses UTF-8 JSON with sorted keys, unescaped Unicode, compact
-separators and no NaN or infinite values. The hash detects inconsistent bytes;
-it is not a signature or proof of authorship. See
+separators and no NaN or infinite values. A record must also be exactly the
+bytes PageLedger writes for it (sorted keys, two-space indent, one final
+newline), so whitespace or anything else added to the file makes it invalid. The
+hash detects inconsistent bytes; it is not a signature or proof of authorship. See
 [`checkpoint.schema.json`](../schemas/checkpoint.schema.json) and
 [`checkpoint-page.schema.json`](../schemas/checkpoint-page.schema.json).
 
@@ -82,9 +84,18 @@ Once the final manifest exists, the ordinary run artifacts are the record of
 the run.
 Resume rechecks original source bytes and verifies a finalized successful run
 without replaying its historical checkpoint or loading an adapter. Valid later
-`align` changes are preserved. Failed finalized runs are refused. `verify` does not
-certify the retained historical recovery records of a finalized run; an
-interrupted run with valid recovery records is still reported as incomplete.
+`align` changes are preserved. Failed finalized runs are refused. For a
+finalized run, `verify` reads every retained recovery record and requires each
+provenance line, and each quality line apart from the grade fields that grading
+adds later, to be the one its page's record holds (`recovery_record_mismatch`).
+An interrupted run with valid recovery records is still reported as incomplete.
+
+Recovery checks every file under `evidence/` as it checks `raw/` and
+`normalized/`: a saved result or partial result must name it. A request that
+failed or ended with an unknown outcome leaves no record of the image it sent,
+so while the run has such a page, a JPEG file directly in `evidence/` is
+accepted too. Any other file, or a symbolic link, is refused as an unexpected
+recovery evidence artifact. Hidden files are ignored.
 
 ## Frozen job identity
 

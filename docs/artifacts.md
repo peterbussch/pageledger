@@ -204,7 +204,14 @@ gets the warning `derived_evidence_differs`, naming the file, and still passes.
 Text quality signals themselves (shape, repetition, language and model-remark
 warnings) are not derived again, since that would need the source PDF, the
 parent run and the declared language; verify does check each quality line's
-confidence and the engine's own warnings against the provenance. Hidden files under `raw/` or `normalized/`, such as the
+confidence and the engine's own warnings against the provenance. In a resumable
+run, each quality line must also be the one its page's recovery record holds,
+apart from the grade fields that grading adds. `cost.json` is built again from
+the provenance and the config. Each JSON, JSONL and YAML file must be exactly
+the bytes PageLedger writes for the values in it, and from 0.10.1 the manifest
+records the SHA-256 of each file artifact, so a byte changed, removed or added
+in any of them fails. Every file under `evidence/` must be an image a record
+names. Hidden files under `raw/`, `normalized/` or `evidence/`, such as the
 `.DS_Store` and `._` files Finder and exFAT copies leave, are named in a
 `stray_file` warning and otherwise ignored. See the executable
 [first-run review example](first-run.md#record-review-decisions-outside-the-run).

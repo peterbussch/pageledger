@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -131,6 +132,13 @@ def test_a_stage_run_from_another_tree_is_refused(setup, tmp_path):  # noqa: F81
     copy = _copy(setup[2], tmp_path)
     shutil.rmtree(copy / "attempts" / "local_text")
     shutil.copytree(other / "attempts" / "local_text", copy / "attempts" / "local_text")
+    # Bind the foreign manifest too, so the refusal comes from the recovery identity.
+    job = read_record(copy / "job.json")
+    for stage in job["stages"]:
+        if stage["run_path"] == "attempts/local_text":
+            manifest = copy / stage["run_path"] / "manifest.json"
+            stage["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    write_record(copy / "job.json", job)
     result = verify_job(copy)
     assert result["status"] == "fail"
     assert result["error"] == "Invalid recovery job identity or plan"

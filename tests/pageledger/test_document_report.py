@@ -9,6 +9,7 @@ import pytest
 from jsonschema import validate
 
 from pageledger.document_report import (
+    _document_text,
     build_document_report,
     render_document_report,
     render_transcript,
@@ -339,7 +340,7 @@ def test_verification_rejects_review_without_a_matching_decision(tmp_path, legac
         (tmp_path / "transcript.md").write_text(transcript)
         (tmp_path / "report.md").write_text(render_document_report(report))
     report["pages"][0]["review"] = {"decisions": []}
-    (tmp_path / "document.json").write_text(json.dumps(report))
+    (tmp_path / "document.json").write_text(_document_text(report))
 
     with pytest.raises(ValueError, match="Invalid document report"):
         verify_document_report(tmp_path)

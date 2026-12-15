@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -67,26 +68,23 @@ def write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
+def json_text(data: Any) -> str:
+    """The exact text PageLedger writes for a JSON artifact; verify compares against it."""
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+
+def jsonl_text(entries: list[Any]) -> str:
+    """The exact text PageLedger writes for a JSONL artifact: one line per entry."""
+    return "".join(json.dumps(e, sort_keys=True, allow_nan=False) + "\n" for e in entries)
+
+
 def write_json(path: Path, data: dict[str, Any]) -> None:
-    write_text_atomic(
-        path,
-        json.dumps(
-            data,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-            allow_nan=False,
-        )
-        + "\n",
-    )
+    write_text_atomic(path, json_text(data))
 
 
 def write_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
     """Write a list of dicts as JSONL (one JSON object per line)."""
-    write_text_atomic(
-        path,
-        "".join(json.dumps(e, sort_keys=True, allow_nan=False) + "\n" for e in entries),
-    )
+    write_text_atomic(path, jsonl_text(entries))
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -138,20 +136,34 @@ def _can_use_c_safe_dumper(data: dict[str, Any]) -> bool:
     return True
 
 
-def write_yaml(path: Path, data: dict[str, Any]) -> None:
+def yaml_text(data: dict[str, Any]) -> str:
+    """The exact text PageLedger writes for a YAML artifact; verify compares against it."""
     dumper = yaml.SafeDumper
     c_safe_dumper = getattr(yaml, "CSafeDumper", None)
     if c_safe_dumper is not None and _can_use_c_safe_dumper(data):
         dumper = c_safe_dumper
-    write_text_atomic(
-        path,
-        yaml.dump(
-            data,
-            Dumper=dumper,
-            allow_unicode=True,
-            sort_keys=False,
-        ),
-    )
+    return yaml.dump(data, Dumper=dumper, allow_unicode=True, sort_keys=False)
+
+
+def write_yaml(path: Path, data: dict[str, Any]) -> None:
+    write_text_atomic(path, yaml_text(data))
+
+
+# Declared artifacts that are directories: each file in them is bound elsewhere.
+ARTIFACT_DIRECTORIES = frozenset({"raw_dir", "normalized_dir"})
+
+
+def artifact_digests(paths: dict[str, Path]) -> dict[str, str]:
+    """SHA-256 of each declared file artifact, as the manifest records them.
+
+    ``paths`` maps an artifact key to the file whose bytes the run publishes under
+    it. The config snapshot is left out: ``config.sha256`` already binds it.
+    """
+    return {
+        key: hashlib.sha256(path.read_bytes()).hexdigest()
+        for key, path in sorted(paths.items())
+        if key not in ARTIFACT_DIRECTORIES and key != "config_snapshot"
+    }
 
 
 def build_route_map(

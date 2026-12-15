@@ -1306,6 +1306,12 @@ one entry for each nonempty addition. Its anchor covers the selection, ordered
 stage plans and prior outcomes and raw-reading hashes. `verify` rebuilds it from
 disk. `document.json` repeats the history and `report.md` states when pages were
 added.
+Each stage records `manifest_sha256`, the hash of its run's `manifest.json`,
+from 0.10.1 once that run has committed one. `verify` fails a job whose stage
+records a hash and whose manifest is missing or differs, and a job with a
+`completed` stage whose manifest is missing, whatever version wrote it: the
+runner returns only after it writes the manifest. A stage that stopped part-way
+may have none.
 The checksum detects inconsistent content. It does not establish authorship
 or prevent deliberate rewriting.
 

@@ -1826,15 +1826,18 @@ def write_document_report(job: dict, root: Path) -> dict:
     root = Path(root)
     report = build_document_report(job, root)
     transcript = render_transcript(report).encode("utf-8")
-    document = (json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode(
-        "utf-8"
-    )
+    document = _document_text(report).encode("utf-8")
     markdown = render_document_report(report).encode("utf-8")
     atomic_bytes(root / "transcript.md", transcript)
     atomic_bytes(root / "report.md", markdown)
     atomic_bytes(root / "document.json", document)
     verify_document_report(root)
     return report
+
+
+def _document_text(report: dict) -> str:
+    """The exact text of document.json; unlike run artifacts, its keys keep report order."""
+    return json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
 
 
 def verify_document_report(root: Path) -> dict:
@@ -1846,7 +1849,13 @@ def verify_document_report(root: Path) -> dict:
         if (root / name).is_symlink():
             raise ValueError("Unsafe derived report path")
     try:
-        report = json.loads((root / "document.json").read_bytes())
+        text = (root / "document.json").read_text(encoding="utf-8")
+        report = json.loads(text)
+        if text != _document_text(report):
+            raise ValueError(
+                "document.json is not byte for byte what PageLedger writes for the values "
+                "it holds: bytes were added, removed or changed around them"
+            )
         transcript = (root / "transcript.md").read_bytes()
         changed = [
             name

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from pageledger.artifacts import write_json, write_jsonl, write_yaml
+from pageledger.artifacts import artifact_digests, write_json, write_jsonl, write_yaml
 from pageledger.runner import run
 from scripts.pageledger_bench import oracle as oracle_module
 from scripts.pageledger_bench.oracle import compare_runs, validate_run
@@ -510,6 +510,15 @@ def test_only_declared_identity_timestamp_and_extraction_timing_drift_compare_eq
     audit = json.loads((candidate / "audit.json").read_text(encoding="utf-8"))
     (candidate / "audit.md").write_text(
         oracle_module.render_audit_markdown(audit), encoding="utf-8"
+    )
+    # Seal the rewrite as PageLedger would: the manifest hashes the files as they now are.
+    _mutate_json(
+        candidate / "manifest.json",
+        lambda value: value.update(
+            artifact_sha256=artifact_digests(
+                {key: candidate / relative for key, relative in value["artifacts"].items()}
+            )
+        ),
     )
 
     assert old_run_id != new_run_id

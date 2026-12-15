@@ -625,9 +625,16 @@ warning `derived_evidence_differs`, naming the file and the version, and still
 passes. Text-derived quality signals (repetition, language, the comparison with
 a PDF's text layer) are not worked out again.
 
-Hidden files under `raw/` or `normalized/`, such as the `.DS_Store` and `._*`
-files Finder or a copy to an exFAT drive leaves, are named in the warning
-`stray_file` and otherwise ignored. An unreadable source file is the warning
+Every JSON, JSONL and YAML file must be exactly the bytes PageLedger writes
+for its values (`artifact_bytes_invalid`), and a run written from 0.10.1 binds
+each file artifact by the hash its manifest records (`artifact_hash_mismatch`).
+A file under `evidence/` that no record names fails with
+`evidence_artifact_unreferenced`. A job fails when a completed stage's
+`manifest.json` is missing, or differs from the hash `job.json` records.
+
+Hidden files under `raw/`, `normalized/` or `evidence/`, such as the
+`.DS_Store` and `._*` files Finder or a copy to an exFAT drive leaves, are
+named in the warning `stray_file` and otherwise ignored. An unreadable source file is the warning
 `source_unreadable`. A job reports its own warnings only; a stage's warnings,
 such as `stray_file`, show with `verify JOB/attempts/<stage>`.
 

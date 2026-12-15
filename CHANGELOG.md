@@ -3,6 +3,46 @@
 Release changes follow the [artifact compatibility policy](docs/run-manifest-spec.md#compatibility-policy)
 and, from 1.0, [stability](docs/stability.md).
 
+## 0.10.1 - 2026-12-15
+
+Verification now finds a byte changed, removed or added anywhere a job or run
+records, as [stability](docs/stability.md) promises. Tamper tests on 0.10.0
+found four gaps, now closed. Artifacts remain at `schema_version: "0.1"`; the
+two new fields are optional, and jobs and runs written by 0.5.2 to 0.10.0
+verify unchanged.
+
+### Fixed
+
+- A job whose stage run lost its `manifest.json` verified. A `completed` stage
+  now needs its manifest, and from 0.10.1 each stage records the manifest's
+  `manifest_sha256` in `job.json`, so a later deletion or change fails.
+- Whitespace, comments, a second YAML document or other bytes appended to or
+  inserted in a JSON, JSONL or YAML file verified. Every such file, recovery
+  record, normalized page and `document.json` must now be exactly the bytes
+  PageLedger writes for its values (`artifact_bytes_invalid`). All held
+  releases, and a 65-stage job written by 0.9.1, already are.
+- A changed byte inside `cost.json` or `quality.jsonl` could verify. From
+  0.10.1 the run manifest records `artifact_sha256`, the hash of each file
+  artifact, which `align` and `replay` record again. In runs without it,
+  `verify` builds `cost.json` again from the provenance and config
+  (`cost_evidence_mismatch`), and in a resumable run binds each provenance and
+  quality line to its page's recovery record (`recovery_record_mismatch`).
+- A file added to `evidence/` verified. Each file there must be an image a
+  record names (`evidence_artifact_unreferenced`); a symbolic link fails
+  (`evidence_path_invalid`). Interrupted stage runs refuse such files too.
+
+### Limits
+
+- In a run without recovery records and without `artifact_sha256` (a
+  standalone run written before 0.10.1), a changed quality signal that leaves
+  the page's grade unchanged is still not found: signals are not derived again
+  without the source PDF.
+- A failed request leaves no record of the image it sent, and adapters choose
+  their own file names. So in a run with a failed request, or a page whose
+  outcome is unknown, an added JPEG directly in `evidence/` is still accepted.
+- Hidden files in `evidence/`, such as exFAT `._` copies, are named in a
+  `stray_file` warning, as in `raw/` and `normalized/`, and do not fail.
+
 ## 0.10.0 - 2026-12-14
 
 Append-only page selection for document jobs and native, in-memory PDF spread

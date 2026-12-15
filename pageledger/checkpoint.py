@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import ADAPTER_FAILURE_CODES, AdapterFailure, ExtractionResult
-from .image_evidence import validate_input_evidence
+from .artifacts import json_text
+from .image_evidence import evidence_artifacts, unaccounted_evidence, validate_input_evidence
 from .image_source import KIND, manifest_sha256, read_sha256
 from .layout import layout_sha256
 from .replay import _adapter_code_sha256, _package_code_sha256
@@ -127,20 +128,20 @@ def atomic_bytes(path: Path, content: bytes) -> None:
 
 def write_record(path: Path, payload: dict[str, Any]) -> None:
     envelope = {"schema_version": "0.1", "sha256": digest(payload), "payload": payload}
-    atomic_bytes(
-        path,
-        (
-            json.dumps(envelope, sort_keys=True, ensure_ascii=False, allow_nan=False, indent=2)
-            + "\n"
-        ).encode(),
-    )
+    atomic_bytes(path, json_text(envelope).encode())
 
 
 def read_record(path: Path) -> dict[str, Any]:
+    """A record's payload, when the file is exactly the bytes ``write_record`` wrote.
+
+    The envelope's hash covers the payload's values; the byte comparison covers the
+    rest, so whitespace or anything else added to the file is refused as well.
+    """
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError("missing or unsafe record")
-        envelope = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        envelope = json.loads(text)
         if (
             not isinstance(envelope, dict)
             or set(envelope) != {"schema_version", "sha256", "payload"}
@@ -149,6 +150,8 @@ def read_record(path: Path) -> dict[str, Any]:
             or envelope["sha256"] != digest(envelope["payload"])
         ):
             raise ValueError("invalid envelope or checksum")
+        if text != json_text(envelope):
+            raise ValueError("bytes were added or changed outside the recorded values")
         return envelope["payload"]
     except (OSError, UnicodeError, TypeError, ValueError) as exc:
         raise ValueError(f"Recovery record invalid: {path.name}") from exc
@@ -556,6 +559,7 @@ class Checkpoint:
                 p.name not in allowed and not p.name.startswith(".") for p in path.iterdir()
             ):
                 raise ValueError("Unexpected recovery output artifact")
+        self._check_evidence_inventory()
         if sources:
             self.check_sources()
 
@@ -580,6 +584,30 @@ class Checkpoint:
                 prompt_sha256=hashlib.sha256((page.get("prompt") or "").encode()).hexdigest(),
             )
         return result
+
+    def _check_evidence_inventory(self) -> None:
+        """Refuse an image in evidence/ that no page record accounts for.
+
+        A saved result or partial result names the images it was read from. A page
+        whose request failed without a kept partial, or whose outcome is unknown, may
+        have left the image it sent, under whatever name its adapter chose.
+        """
+        named: set[str] = set()
+        unrecorded: set[str] = set()
+        for page_id, record in self.records.items():
+            for key in ("result", "partial_result"):
+                saved = record.get(key)
+                if isinstance(saved, dict):
+                    named |= evidence_artifacts(saved.get("input_evidence"))
+            if record["state"] in {"started", "outcome_unknown", "failed"}:
+                unrecorded.add(page_id)
+        try:
+            found = unaccounted_evidence(self.root, named, unrecorded)
+        except OSError as exc:
+            raise ValueError("Recovery evidence directory cannot be read") from exc
+        for relative, why in found:
+            if why != "hidden":
+                raise ValueError(f"Unexpected recovery evidence artifact: {relative} ({why})")
 
     def _check_file(self, path: Path, expected: str) -> None:
         try:

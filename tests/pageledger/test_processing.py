@@ -629,24 +629,26 @@ def test_partial_image_failure_is_retained_never_selected_or_retried(setup, monk
 
 
 def test_forged_internally_consistent_report_is_not_authoritative_over_job(setup):
-    from pageledger.document_report import render_document_report
+    from pageledger.document_report import _document_text, render_document_report
 
     launch(setup)
     path = setup[2] / "document.json"
     report = json.loads(path.read_text())
     report["source_retention"]["preservation"] = "preserved"
-    path.write_text(json.dumps(report))
+    path.write_text(_document_text(report))
     (setup[2] / "report.md").write_text(render_document_report(report))
     assert verify_job(setup[2])["status"] == "fail"
 
 
 def test_verify_job_rejects_selected_output_without_its_attempt(setup):
+    from pageledger.document_report import _document_text
+
     launch(setup, pages="1")
     path = setup[2] / "document.json"
     report = json.loads(path.read_text())
     assert report["pages"][0]["selected_output"] is not None
     report["pages"][0]["attempts"] = []
-    path.write_text(json.dumps(report))
+    path.write_text(_document_text(report))
 
     result = verify_job(setup[2])
 

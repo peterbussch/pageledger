@@ -31,6 +31,7 @@ from .adapters import (
     named_by_record,
     trusted_endpoints,
 )
+from .artifacts import ARTIFACT_DIRECTORIES, ARTIFACT_PATHS
 from .budget import BudgetExceededError
 from .checkpoint import (
     Checkpoint,
@@ -392,6 +393,12 @@ def _evidence_files_without_following_symlinks(root: Path) -> Iterator[Path]:
         except OSError:
             continue
 
+
+# A stage run's files that verification hashes: its config snapshot and every file
+# artifact its manifest binds. Hashed once, in parallel, before its run is verified.
+_HASHED_RUN_FILES = tuple(
+    relative for key, relative in ARTIFACT_PATHS.items() if key not in ARTIFACT_DIRECTORIES
+)
 
 # Commands that may change a job outside the directory it was written in, as recorded,
 # and as a person types them now.
@@ -1187,6 +1194,31 @@ def _retain_contested(
         }
 
 
+def _bind_child_manifest(stage: dict, child: Path, *, record: bool) -> None:
+    """A stage run's manifest.json is its commit, and the job binds it by hash.
+
+    The runner writes the manifest last and returns only after it, so a completed
+    stage has one; a stage that stopped part-way may not. Once the job records the
+    manifest's SHA-256 (from 0.10.1, when ``record`` is set), the manifest must stay
+    exactly those bytes, so a manifest deleted or changed later is found.
+    """
+    manifest = child / "manifest.json"
+    where = f"{stage['run_path']}/manifest.json"
+    if not _regular_file_without_following_symlinks(manifest):
+        if manifest.exists() or manifest.is_symlink():
+            raise ValueError(f"Stage {stage['stage_id']}: {where} is not a regular file")
+        if stage["status"] == "completed" or "manifest_sha256" in stage:
+            raise ValueError(f"Stage {stage['stage_id']} finished its run, but {where} is missing")
+        return
+    sha256 = file_digest(manifest)
+    if stage.get("manifest_sha256", sha256) != sha256:
+        raise ValueError(
+            f"Stage {stage['stage_id']}: {where} differs from the SHA-256 job.json records"
+        )
+    if record:
+        stage["manifest_sha256"] = sha256
+
+
 def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: bool = True) -> None:
     """Rebuild the job index from validated durable child evidence before scheduling."""
     from .processing_policy import assess_page
@@ -1215,7 +1247,7 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         if children:
             hash_paths = []
             for _stage_id, child in children:
-                for name in ("config-snapshot.yml", "align-schema-snapshot.yml"):
+                for name in (*_HASHED_RUN_FILES, "align-schema-snapshot.yml"):
                     path = child / name
                     if _regular_file_without_following_symlinks(path):
                         hash_paths.append(path)
@@ -1243,6 +1275,7 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             if stage["status"] not in {"planned", "running"}:
                 raise ValueError("Completed child run is missing")
             continue
+        _bind_child_manifest(stage, child, record=materialize)
         if cache is not None and stage["status"] == "completed":
             cached_attempts = cache.get_verified_stage(
                 stage["stage_id"], child, stage["config_sha256"]

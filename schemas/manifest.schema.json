@@ -493,6 +493,17 @@
       },
       "additionalProperties": false
     },
+    "artifact_sha256": {
+      "type": "object",
+      "description": "From 0.10.1: SHA-256 of each declared file artifact except config_snapshot (bound by config.sha256), keyed as in artifacts. raw/ and normalized/ files are bound by provenance and by alignment.",
+      "propertyNames": {
+        "pattern": "^[a-z_]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
     "artifacts": {
       "type": "object",
       "description": "Relative paths to all run artifacts.",

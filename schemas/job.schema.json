@@ -1737,6 +1737,11 @@
                   "not_started"
                 ]
               },
+              "manifest_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 of the stage run's manifest.json, recorded from 0.10.1 once the run has committed one. verify requires that manifest, byte for byte."
+              },
               "tiles": {
                 "type": "object",
                 "description": "The tile plan of a stage that reads its page in tiles; the plan itself is in the stage's configuration.",

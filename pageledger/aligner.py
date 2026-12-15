@@ -540,7 +540,7 @@ def _apply_alignment(
     schema_snapshot: str | None,
 ) -> None:
     """Serialize the complete plan before replacing any derived artifact."""
-    from .artifacts import write_json, write_jsonl, write_yaml
+    from .artifacts import ARTIFACT_PATHS, artifact_digests, write_json, write_jsonl, write_yaml
 
     with tempfile.TemporaryDirectory(prefix=".align-", dir=out_dir) as temp_name:
         stage = Path(temp_name)
@@ -555,6 +555,17 @@ def _apply_alignment(
         (stage / "run.log").write_text(run_log, encoding="utf-8")
         if schema_snapshot is not None:
             (stage / "align-schema-snapshot.yml").write_text(schema_snapshot, encoding="utf-8")
+        declared = manifest.get("artifacts")
+        published = {
+            key: stage / relative if (stage / relative).is_file() else out_dir / relative
+            for key, relative in (
+                declared if isinstance(declared, dict) else ARTIFACT_PATHS
+            ).items()
+            if isinstance(relative, str)
+        }
+        manifest["artifact_sha256"] = artifact_digests(
+            {key: path for key, path in published.items() if path.is_file()}
+        )
         write_json(stage / "manifest.json", manifest)
 
         normalized_dir = out_dir / "normalized"

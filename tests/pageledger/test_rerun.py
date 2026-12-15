@@ -509,6 +509,7 @@ def test_rerun_cli_roundtrip(tmp_path):
 
 def test_rerun_refuses_a_page_id_that_would_leave_the_output_folder(tmp_path):
     import pytest
+    from test_verify import _seal
 
     from pageledger.verify import verify_run
 
@@ -519,6 +520,7 @@ def test_rerun_refuses_a_page_id_that_would_leave_the_output_folder(tmp_path):
         path = parent / name
         text = path.read_text(encoding="utf-8").replace("doc_0001_page_0001", "../../escaped")
         path.write_text(text, encoding="utf-8")
+    _seal(parent)
     assert verify_run(parent)["status"] == "pass"
     with pytest.raises(ValueError, match="did not route"):
         _do_rerun(parent, tmp_path)

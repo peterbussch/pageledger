@@ -388,3 +388,65 @@ def validate_tile_text(evidence: Any, text: str) -> None:
         cursor += tile["text_length"]
     if cursor != len(text):
         raise _invalid("the reading has text that no tile accounts for")
+
+
+def evidence_artifacts(evidence: Any) -> set[str]:
+    """The retained JPEGs an input-evidence descriptor names, relative to its run."""
+    if not isinstance(evidence, dict):
+        return set()
+    images = evidence.get("tiles") if evidence.get("kind") == "page_tiles" else [evidence]
+    if not isinstance(images, list):
+        return set()
+    return {
+        image["artifact"]
+        for image in images
+        if isinstance(image, dict) and isinstance(image.get("artifact"), str)
+    }
+
+
+def unaccounted_evidence(
+    root: Path, named: set[str], unrecorded_pages: set[str]
+) -> list[tuple[str, str]]:
+    """Each entry under ``root/evidence`` that no record accounts for, as (path, why).
+
+    A file is accounted for when a descriptor names it. A page whose request ended
+    without a kept descriptor (a failure, or an unknown outcome) leaves no record of
+    the image it sent, and an adapter chooses its own file names, so while any such
+    page exists, a regular JPEG file directly in ``evidence/`` is accounted for too.
+    ``why`` is ``symlink``, ``hidden`` (a dot name, which the caller may treat as a
+    stray copy artifact) or ``unrecorded``. Symlinks and hidden folders are not
+    entered.
+    """
+    directory = root / "evidence"
+    if directory.is_symlink():
+        return [("evidence", "symlink")]
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        return [("evidence", "unrecorded")]
+
+    def sent_for_unrecorded_page(entry: os.DirEntry[str]) -> bool:
+        return (
+            bool(unrecorded_pages)
+            and Path(entry.path).parent == directory
+            and Path(entry.name).suffix.lower() in {".jpg", ".jpeg"}
+            and entry.is_file(follow_symlinks=False)
+        )
+
+    found: list[tuple[str, str]] = []
+    pending = [directory]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                if entry.is_symlink():
+                    found.append((relative, "symlink"))
+                elif entry.name.startswith("."):
+                    found.append((relative, "hidden"))
+                elif entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif relative not in named and not sent_for_unrecorded_page(entry):
+                    found.append((relative, "unrecorded"))
+    return sorted(found)

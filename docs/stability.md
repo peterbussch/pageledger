@@ -98,7 +98,13 @@ them).
   rebuilt without the 0.9 rules.
 
 Verification finds any inconsistency inside a run or a job: a byte changed,
-removed or added anywhere it records. It cannot find a consistent rewrite, in
+removed or added anywhere it records. Each JSON, JSONL and YAML file must be
+exactly what PageLedger writes for its values, in runs and jobs of every
+version. From 0.10.1 a run's manifest records the hash of each file artifact
+and a job records the hash of each stage's manifest. Older runs hold their
+values by relations and by what verify derives again: `cost.json` from the
+provenance, and in a stage run each provenance and quality line from its
+page's recovery record. Every file in `evidence/` must be one a record names. It cannot find a consistent rewrite, in
 which someone changes the record and then rebuilds the report and every hash
 with PageLedger's own code; nothing outside the folder anchors it. To anchor a
 deposit, put the job in a repository that timestamps it or assigns it a DOI, or

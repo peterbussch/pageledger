@@ -36,10 +36,12 @@ from .adapters import (
 )
 from .aligner import ALIGNABLE_FORMATS, align_page, load_schema_spec
 from .artifacts import (
+    artifact_digests,
     build_audit,
     build_manifest,
     build_rerun_manifest,
     build_route_map,
+    json_text,
     read_jsonl,
     reads_spread_cuts,
     render_audit_markdown,
@@ -1285,19 +1287,7 @@ def _run_pages(
                     from .checkpoint import atomic_bytes
 
                     if _checkpoint.records[page_id]["state"] != "completed":
-                        atomic_bytes(
-                            normalized_path,
-                            (
-                                json.dumps(
-                                    alignment,
-                                    ensure_ascii=False,
-                                    sort_keys=True,
-                                    indent=2,
-                                    allow_nan=False,
-                                )
-                                + "\n"
-                            ).encode(),
-                        )
+                        atomic_bytes(normalized_path, json_text(alignment).encode())
                 else:
                     write_json(normalized_path, alignment)
                 alignments[page_id] = alignment
@@ -1528,6 +1518,10 @@ def _run_pages(
     )
     log_event = [entry for entry in log_event if _should_log(cast(str, entry["level"]), log_level)]
     write_jsonl(out_dir / "run.log", log_event)
+    # Every byte the manifest points to is bound by hash, so verify finds any change.
+    manifest["artifact_sha256"] = artifact_digests(
+        {key: out_dir / relative for key, relative in manifest["artifacts"].items()}
+    )
     # The manifest is the commit indicator for a fully written run directory.
     # Write it only after every artifact it points to exists.
     phase_clock.switch("manifest_commit")
@@ -1542,13 +1536,7 @@ def _run_pages(
             if artifact.is_file() and not artifact.is_symlink():
                 with artifact.open("rb") as handle:
                     os.fsync(handle.fileno())
-        atomic_bytes(
-            out_dir / "manifest.json",
-            (
-                json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
-                + "\n"
-            ).encode(),
-        )
+        atomic_bytes(out_dir / "manifest.json", json_text(manifest).encode())
     else:
         write_json(out_dir / "manifest.json", manifest)
     phase_clock.switch("result_return")

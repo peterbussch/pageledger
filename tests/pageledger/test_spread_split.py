@@ -26,6 +26,7 @@ from test_image_evidence import image_descriptor
 from pageledger import adapters as adapters_module
 from pageledger import processing, runner, spread_split
 from pageledger.adapters import ExtractionResult
+from pageledger.artifacts import artifact_digests, json_text, jsonl_text
 from pageledger.checkpoint import read_record, write_record
 from pageledger.export import export_job
 from pageledger.image_source import carrier_page
@@ -1811,11 +1812,30 @@ def test_a_changed_job_map_fails_verify(tamper_job, mutate, rehash, message):
         resume_job(out)
 
 
+def _reseal(child: Path) -> None:
+    """Hash an edited stage run again, as a forger who knows PageLedger's format would,
+    so the check under test, not the hash chain, is what refuses the edit."""
+    path = child / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if "artifact_sha256" in manifest:
+        manifest["artifact_sha256"] = artifact_digests(
+            {key: child / relative for key, relative in manifest["artifacts"].items()}
+        )
+    path.write_text(json_text(manifest), encoding="utf-8")
+    root = child.parent.parent
+    job = read_record(root / "job.json")
+    for stage in job["stages"]:
+        if root / stage["run_path"] == child and "manifest_sha256" in stage:
+            stage["manifest_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    write_record(root / "job.json", job)
+
+
 def _edit_manifest(child: Path, change) -> None:
     path = child / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     change(manifest["inputs"][0])
-    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json_text(manifest), encoding="utf-8")
+    _reseal(child)
 
 
 def _edit_provenance(child: Path, change, page_number: int = 2) -> None:
@@ -1824,10 +1844,8 @@ def _edit_provenance(child: Path, change, page_number: int = 2) -> None:
     for line in lines:
         if line["source"]["page_number"] == page_number:
             change(line["source"])
-    path.write_text(
-        "".join(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n" for line in lines),
-        encoding="utf-8",
-    )
+    path.write_text(jsonl_text(lines), encoding="utf-8")
+    _reseal(child)
 
 
 @pytest.mark.parametrize(
@@ -1902,7 +1920,9 @@ def test_a_changed_stage_record_fails_verify(flagged_job, edit, change):
     job = verify_job(out)
     assert job["status"] == "fail", job
     if report["status"] == "fail":
-        assert {error["code"] for error in report["errors"]} == {"source_identity_mismatch"}
+        # A changed provenance line also differs from its page's recovery record.
+        codes = {error["code"] for error in report["errors"]} - {"recovery_record_mismatch"}
+        assert codes == {"source_identity_mismatch"}
     else:
         # A stage run alone cannot know the job's map: the job's own check binds it.
         assert "spread map disagrees" in job["error"]
@@ -1981,9 +2001,18 @@ def test_verify_checks_the_recorded_cuts_and_does_not_make_them_again(flagged_jo
     """
     out, _source, _calls = flagged_job
     child = out / "attempts" / "local_text"
-    _edit_provenance(
-        child, lambda source: source["spread"]["image"].__setitem__("sha256", "a" * 64)
-    )
+
+    def forged(source: dict) -> None:
+        source["spread"]["image"]["sha256"] = "a" * 64
+
+    _edit_provenance(child, forged)
+    # The page's recovery record holds its provenance line too, so a forger edits both.
+    for path in sorted((child / ".checkpoint" / "pages").glob("*.json")):
+        record = read_record(path)
+        provenance = (record.get("completion") or {}).get("provenance")
+        if provenance and provenance["source"]["page_number"] == 2:
+            forged(provenance["source"])
+            write_record(path, record)
     _edit_manifest(
         child, lambda entry: entry["spread_split"].__setitem__("renderer", "pdftoppm version 9")
     )

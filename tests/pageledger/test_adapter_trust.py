@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from pageledger import runner
+from pageledger.artifacts import json_text
 from pageledger.checkpoint import digest, file_digest
 
 CONFIG = """\
@@ -51,6 +52,7 @@ def _evil_job(
     job["status"] = "processing"
     stage = job["stages"][0]
     stage["status"] = "planned"
+    stage.pop("manifest_sha256")  # a planned stage has no committed run to bind
     shutil.rmtree(job_dir / stage["run_path"])
     config_path = job_dir / stage["config_path"]
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -63,7 +65,7 @@ def _evil_job(
     for page in job["pages"]:
         page["attempts"] = []
     envelope["sha256"] = digest(job)
-    (job_dir / "job.json").write_text(json.dumps(envelope), encoding="utf-8")
+    (job_dir / "job.json").write_text(json_text(envelope), encoding="utf-8")
     return job_dir
 
 
@@ -95,7 +97,7 @@ def _evil_run(tmp_path: Path, marker: Path) -> Path:
     envelope = json.loads((out / "checkpoint.json").read_text(encoding="utf-8"))
     envelope["payload"]["config_sha256"] = file_digest(snapshot)
     envelope["sha256"] = digest(envelope["payload"])
-    (out / "checkpoint.json").write_text(json.dumps(envelope), encoding="utf-8")
+    (out / "checkpoint.json").write_text(json_text(envelope), encoding="utf-8")
     return out
 
 
@@ -134,7 +136,7 @@ def _evil_bundle(
                 fix(item)
 
     fix(manifest)
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest_path.write_text(json_text(manifest), encoding="utf-8")
     record = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
     for entry in record["files"]:
         path = bundle / entry["path"]
@@ -231,7 +233,7 @@ def test_a_trusted_module_cannot_lead_to_code_it_only_imports(tmp_path, spec):
     envelope = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
     envelope["payload"]["stages"][0]["config_sha256"] = file_digest(config_path)
     envelope["sha256"] = digest(envelope["payload"])
-    (job_dir / "job.json").write_text(json.dumps(envelope), encoding="utf-8")
+    (job_dir / "job.json").write_text(json_text(envelope), encoding="utf-8")
     resumed = _cli("resume", str(job_dir), "--adapter-path", str(mine), cwd=tmp_path)
     assert resumed.returncode != 0
     assert not marker.exists()
@@ -356,7 +358,7 @@ def test_a_refused_run_is_byte_identical(tmp_path):
     envelope = json.loads(page.read_text(encoding="utf-8"))
     envelope["payload"] = {**envelope["payload"], "state": "started", "started_at": "x"}
     envelope["sha256"] = digest(envelope["payload"])
-    page.write_text(json.dumps(envelope), encoding="utf-8")
+    page.write_text(json_text(envelope), encoding="utf-8")
     before = _snapshot(run_dir)
     resumed = _cli("resume", str(run_dir), cwd=tmp_path)
     assert resumed.returncode != 0
@@ -375,7 +377,12 @@ def test_an_installed_adapter_resumes_from_its_own_package_folder(tmp_path):
         encoding="utf-8",
     )
     job_dir = _evil_job(tmp_path, tmp_path / "unused", "their_reader.reader:Adapter", {})
-    env = {**os.environ, "PYTHONPATH": str(installed)}
+    # Keep the checkout under test importable when it is reached through PYTHONPATH.
+    inherited = os.environ.get("PYTHONPATH")
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(installed), *([inherited] if inherited else [])]),
+    }
     resumed = subprocess.run(
         [
             sys.executable,
