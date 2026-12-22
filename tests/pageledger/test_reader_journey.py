@@ -19,7 +19,7 @@ def _fake_pageledger_environment(
     tmp_path: Path, *, distribution_version: str | None
 ) -> tuple[Path, Path]:
     environment = tmp_path / "environment"
-    venv.EnvBuilder(with_pip=False).create(environment)
+    venv.EnvBuilder(with_pip=False, symlinks=(os.name != "nt")).create(environment)
     python = environment / "bin" / "python"
     purelib = Path(
         subprocess.run(
