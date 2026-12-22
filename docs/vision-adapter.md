@@ -154,6 +154,7 @@ reading you expect before lowering it.
 | `timeout_seconds` | 300 | Longest wait for the whole answer, at most 600. A response that is still trickling in at that point fails as `MODEL_TIMEOUT`. |
 | `max_image_side` | 2048 | Longest side of the page image in pixels, from 256 to 4096. |
 | `reasoning_effort` | not sent | `none`, `minimal`, `low`, `medium` or `high`, sent as the request's `reasoning_effort` for models that reason before answering. |
+| `tile_concurrency` | 1 | Number of tiles of a tiled page rendered and sent in parallel, from 1 to 16. Completed tiles are reassembled in plan order; after a page-stopping failure no new tiles start while tiles already in flight finish and are kept. |
 
 A job can have the adapter read a page in tiles
 ([Read dense pages in tiles](processing-spec.md#read-dense-pages-in-tiles)):

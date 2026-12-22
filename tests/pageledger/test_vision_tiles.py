@@ -467,3 +467,280 @@ def test_a_prompt_too_long_for_any_tile_is_refused_before_anything_is_paid(tiled
             source, page_id="p1", page_number=1, action="transcribe_text", prompt="x" * 70_000
         )
     assert not log.exists() or not log.read_text()
+
+
+# -- Bounded parallel tile extraction ---------------------------------------------
+
+
+def _stub_tile_jpeg(width: int, height: int = 8) -> bytes:
+    return (
+        b"\xff\xd8\xff\xc0"
+        + struct.pack(">H B H H B", 17, 8, height, width, 3)
+        + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+        + b"\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00\x00\xff\xd9"
+    )
+
+
+def _six_tile_plan() -> dict:
+    plan = column_plan(max_tiles=6)
+    assert len(plan["tiles"]) == 6
+    return plan
+
+
+def _tile_index_from_body(body: bytes) -> int:
+    import base64
+
+    url = json.loads(body)["messages"][0]["content"][1]["image_url"]["url"]
+    jpeg = base64.b64decode(url.split(",", 1)[1])
+    width, _ = vision.jpeg_dimensions(jpeg)
+    return width - 100
+
+
+def _make_parallel_adapter(run: Path, plan: dict, *, tile_concurrency: int) -> vision.VisionAdapter:
+    return vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="requested",
+        max_image_side=plan["settings"]["max_image_side"],
+        evidence_dir=str(run / "evidence"),
+        tiles=plan,
+        tile_concurrency=tile_concurrency,
+    )
+
+
+def _fake_render_fn(plan: dict, *, on_tile=None):
+    index_by_id = {tile["tile_id"]: idx for idx, tile in enumerate(plan["tiles"])}
+
+    def render(_source: Path, _page_number: int, tile: dict):
+        idx = index_by_id[tile["tile_id"]]
+        if on_tile is not None:
+            on_tile(idx, tile)
+        jpeg = _stub_tile_jpeg(100 + idx, 8)
+        crop = {
+            "kind": "box",
+            "units": "pdf_points",
+            "x": float(tile["x"]),
+            "y": float(tile["y"]),
+            "width": float(tile["width"]),
+            "height": float(tile["height"]),
+        }
+        return jpeg, 150.0, ["-r", "150.0000"], crop
+
+    return render
+
+
+@pytest.mark.parametrize("bad", [0, -1, 17, True, "2"])
+def test_tile_concurrency_validation_rejects_invalid_values(tmp_path, bad):
+    with pytest.raises(ValueError, match="tile_concurrency"):
+        vision.VisionAdapter(
+            base_url="http://127.0.0.1:9/v1",
+            model="m",
+            tile_concurrency=bad,
+        )
+
+
+@pytest.mark.parametrize("good", [1, 16])
+def test_tile_concurrency_validation_accepts_bounds(good):
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=good,
+    )
+    assert adapter.tile_concurrency == good
+
+
+def test_parallel_tile_extraction_runs_concurrently_and_matches_serial_output(tiled, monkeypatch):
+    import threading
+    import time
+
+    _, _, base_run, source, _ = tiled
+    plan = _six_tile_plan()
+
+    def make_reply(idx: int) -> dict:
+        return {
+            "model": "served",
+            "provider": "p",
+            "choices": [{"message": {"content": f"tile-text-{idx}"}, "finish_reason": "stop"}],
+            "usage": {"total_tokens": 10 + idx, "cost_usd": 0.01 * (idx + 1)},
+        }
+
+    # Serial baseline
+    serial_run = base_run / "serial"
+    serial_run.mkdir()
+    serial_adapter = _make_parallel_adapter(serial_run, plan, tile_concurrency=1)
+    monkeypatch.setattr(serial_adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(
+        serial_adapter, "_post", lambda body: make_reply(_tile_index_from_body(body))
+    )
+    serial_res = serial_adapter.extract(
+        source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+    )
+
+    # Parallel run with concurrency proof (Barrier) and reversed delays
+    par_run = base_run / "parallel"
+    par_run.mkdir()
+    par_adapter = _make_parallel_adapter(par_run, plan, tile_concurrency=2)
+    barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+
+    def parallel_post(body: bytes) -> dict:
+        nonlocal in_flight, max_in_flight
+        idx = _tile_index_from_body(body)
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if idx in (0, 1):
+                barrier.wait()
+            # Reversed delays so later tiles finish before earlier tiles.
+            time.sleep(0.02 * (5 - idx))
+            return make_reply(idx)
+        finally:
+            with lock:
+                in_flight -= 1
+
+    monkeypatch.setattr(par_adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(par_adapter, "_post", parallel_post)
+    par_res = par_adapter.extract(
+        source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+    )
+
+    assert max_in_flight >= 2
+    assert par_res.content == serial_res.content
+    assert par_res.usage["tokens"] == serial_res.usage["tokens"]
+    assert par_res.usage["cost_usd"] == serial_res.usage["cost_usd"]
+    serial_tiles = serial_res.input_evidence["tiles"]
+    par_tiles = par_res.input_evidence["tiles"]
+    assert [t["tile_id"] for t in par_tiles] == [t["tile_id"] for t in serial_tiles]
+    for pt, st in zip(par_tiles, serial_tiles, strict=True):
+        assert pt["outcome"] == st["outcome"] == "completed"
+        assert pt["text_offset"] == st["text_offset"]
+        assert pt["text_length"] == st["text_length"]
+        assert pt["text_sha256"] == st["text_sha256"]
+    validate_input_evidence(par_res.input_evidence, root=par_run, page_number=1)
+    validate_tile_text(par_res.input_evidence, par_res.content)
+
+
+@pytest.mark.parametrize(("code", "status"), [("MODEL_RATE_LIMIT", 429), ("MODEL_AUTH", 401)])
+def test_parallel_tile_extraction_stops_submitting_on_page_stopping_failure(
+    tiled, monkeypatch, code, status
+):
+    import threading
+
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+    barrier = threading.Barrier(2, timeout=5)
+    rendered: list[int] = []
+    sent: list[int] = []
+    lock = threading.Lock()
+
+    def on_tile(idx: int, _tile: dict) -> None:
+        with lock:
+            rendered.append(idx)
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        with lock:
+            sent.append(idx)
+        if idx in (0, 1):
+            barrier.wait()
+        if idx == 1:
+            raise AdapterFailure(code, http_status=status)
+        return reply(f"text {idx}")
+
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan, on_tile=on_tile))
+    monkeypatch.setattr(adapter, "_post", post)
+    with pytest.raises(AdapterFailure) as caught:
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+    assert caught.value.code == code
+    assert caught.value.http_status == status
+    assert sorted(rendered) == [0, 1]
+    assert sorted(sent) == [0, 1]
+    partial = caught.value.partial_result
+    assert partial is not None
+    assert partial.content == "text 0"
+    tiles = partial.input_evidence["tiles"]
+    assert [(t["tile_id"], t["outcome"], t["failure_code"]) for t in tiles] == [
+        ("t01", "completed", None),
+        ("t02", "failed", code),
+    ]
+    validate_input_evidence(partial.input_evidence, root=run, page_number=1)
+    validate_tile_text(partial.input_evidence, partial.content)
+
+
+def test_parallel_tile_extraction_continues_past_non_stopping_failure(tiled, monkeypatch):
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        if idx == 1:
+            return reply("cut off", finish="length")
+        return reply(f"text {idx}")
+
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(adapter, "_post", post)
+    result = adapter.extract(
+        source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+    )
+    tiles = result.input_evidence["tiles"]
+    assert [(t["tile_id"], t["outcome"], t["failure_code"]) for t in tiles] == [
+        ("t01", "completed", None),
+        ("t02", "failed", "MODEL_OUTPUT_TRUNCATED"),
+        ("t03", "completed", None),
+        ("t04", "completed", None),
+        ("t05", "completed", None),
+        ("t06", "completed", None),
+    ]
+    assert result.content == "text 0\ntext 2\ntext 3\ntext 4\ntext 5"
+    validate_input_evidence(result.input_evidence, root=run, page_number=1)
+    validate_tile_text(result.input_evidence, result.content)
+
+
+def test_parallel_tile_extraction_render_error_stops_new_tiles_and_keeps_in_flight(
+    tiled, monkeypatch
+):
+    import threading
+
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+    t01_in_post = threading.Event()
+    t02_failed = threading.Event()
+    rendered: list[int] = []
+    lock = threading.Lock()
+
+    def on_tile(idx: int, _tile: dict) -> None:
+        with lock:
+            rendered.append(idx)
+        if idx == 1:
+            assert t01_in_post.wait(timeout=5)
+            t02_failed.set()
+            raise AdapterFailure("IMAGE_RENDER_ERROR")
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        if idx == 0:
+            t01_in_post.set()
+            assert t02_failed.wait(timeout=5)
+        return reply(f"text {idx}")
+
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan, on_tile=on_tile))
+    monkeypatch.setattr(adapter, "_post", post)
+    with pytest.raises(AdapterFailure) as caught:
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+    assert caught.value.code == "IMAGE_RENDER_ERROR"
+    assert sorted(rendered) == [0, 1]
+    partial = caught.value.partial_result
+    assert partial is not None
+    assert partial.content == "text 0"
+    assert [t["tile_id"] for t in partial.input_evidence["tiles"]] == ["t01"]
+    validate_input_evidence(partial.input_evidence, root=run, page_number=1)
+    validate_tile_text(partial.input_evidence, partial.content)

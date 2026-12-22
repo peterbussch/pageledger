@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import timezone
 from pathlib import Path
 from typing import Any
@@ -99,8 +101,24 @@ def _reading(response: dict[str, Any]) -> tuple[str, str | None]:
     return content, None
 
 
+@dataclass(frozen=True)
+class _TileOutcome:
+    index: int
+    dpi: float | None = None
+    record: dict[str, Any] | None = None
+    usage: Any = None
+    content: str | None = None
+    render_error: AdapterFailure | PageLedgerDiagnostic | None = None
+    stop_error: AdapterFailure | None = None
+
+
 def _image_record(
-    artifact: str, jpeg: bytes, crop: dict[str, Any], arguments: list[str]
+    artifact: str,
+    jpeg: bytes,
+    crop: dict[str, Any],
+    arguments: list[str],
+    *,
+    renderer_version: str | None = None,
 ) -> dict[str, Any]:
     width, height = jpeg_dimensions(jpeg)
     return {
@@ -114,7 +132,9 @@ def _image_record(
         "crop": crop,
         "renderer": {
             "command": "pdftoppm",
-            "version": _pdftoppm_model_string(),
+            "version": renderer_version
+            if renderer_version is not None
+            else _pdftoppm_model_string(),
             "parameters": {"arguments": arguments},
         },
     }
@@ -210,6 +230,7 @@ class VisionAdapter:
         reasoning_effort: str | None = None,
         evidence_dir: str | None = None,
         tiles: dict[str, Any] | None = None,
+        tile_concurrency: int = 1,
     ) -> None:
         parsed = urllib.parse.urlsplit(base_url) if isinstance(base_url, str) else None
         if (
@@ -271,7 +292,10 @@ class VisionAdapter:
                 raise ValueError("vision reads tiles only with an evidence_dir")
             if tiles["settings"]["max_image_side"] != max_image_side:
                 raise ValueError("vision tiles were planned for another max_image_side")
+        if type(tile_concurrency) is not int or not 1 <= tile_concurrency <= 16:
+            raise ValueError("vision tile_concurrency must be an integer from 1 to 16")
         self.tiles = tiles
+        self.tile_concurrency = tile_concurrency
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.env_key = env_key
@@ -347,6 +371,69 @@ class VisionAdapter:
             raise AdapterFailure(code, partial_result=result)
         return result
 
+    def _extract_one_tile(
+        self,
+        index: int,
+        tile: dict[str, Any],
+        source: Path,
+        page_id: str,
+        page_number: int,
+        prompt: str,
+        renderer_version: str,
+    ) -> _TileOutcome:
+        assert self.tiles is not None and self.evidence_dir is not None
+        artifact = self.evidence_dir / f"{page_id}-{tile['tile_id']}.jpg"
+        try:
+            if artifact.exists() or artifact.is_symlink():
+                raise AdapterFailure("IMAGE_EVIDENCE_INVALID")
+            jpeg, dpi, arguments, crop = self._render_tile(source, page_number, tile)
+        except (AdapterFailure, PageLedgerDiagnostic) as failure:
+            return _TileOutcome(index=index, render_error=failure)
+        atomic_bytes(artifact, jpeg)
+        record: dict[str, Any] = {
+            "tile_id": tile["tile_id"],
+            "outcome": "failed",
+            "failure_code": None,
+            **_image_record(
+                f"evidence/{artifact.name}",
+                jpeg,
+                crop,
+                arguments,
+                renderer_version=renderer_version,
+            ),
+            "model": None,
+            "provider": None,
+            "text_offset": None,
+            "text_length": None,
+            "text_sha256": None,
+        }
+        try:
+            response = self._post(self._request_body(prompt, jpeg))
+        except AdapterFailure as failure:
+            record["failure_code"] = failure.code
+            return _TileOutcome(
+                index=index,
+                dpi=dpi,
+                record=record,
+                usage=None,
+                stop_error=failure if failure.code in _STOPS_A_PAGE else None,
+            )
+        usage = response.get("usage")
+        record["model"] = _text(response.get("model"))
+        record["provider"] = _text(response.get("provider"))
+        content, failure_code = _reading(response)
+        # A tile where the layout found nothing may be blank; without a layout it is unknown.
+        if (
+            failure_code == "MODEL_EMPTY_RESPONSE"
+            and self.tiles["layout"] is not None
+            and not tile["layout_items"]
+        ):
+            failure_code = None
+        if failure_code is not None:
+            record["failure_code"] = failure_code
+            return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage)
+        return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage, content=content)
+
     def _extract_tiles(
         self, source: Path, page_id: str, page_number: int, prompt: str, started: float
     ) -> ExtractionResult:
@@ -363,6 +450,7 @@ class VisionAdapter:
             raise AdapterFailure("IMAGE_EVIDENCE_INVALID")
         self.evidence_dir.mkdir(exist_ok=True)
         source_sha256 = _read_once(self._source_hashes, source, file_digest)
+        renderer_version = _pdftoppm_model_string()
         evidence: dict[str, Any] = {
             "schema_version": "0.1",
             "kind": "page_tiles",
@@ -401,64 +489,101 @@ class VisionAdapter:
                 warnings,
             )
 
-        for tile in self.tiles["tiles"]:
-            artifact = self.evidence_dir / f"{page_id}-{tile['tile_id']}.jpg"
-            try:
-                if artifact.exists() or artifact.is_symlink():
-                    raise AdapterFailure("IMAGE_EVIDENCE_INVALID")
-                jpeg, dpi, arguments, crop = self._render_tile(source, page_number, tile)
-            except (AdapterFailure, PageLedgerDiagnostic) as failure:
+        tiles_list = self.tiles["tiles"]
+        outcomes: list[_TileOutcome] = []
+        if self.tile_concurrency == 1 or len(tiles_list) <= 1:
+            for index, tile in enumerate(tiles_list):
+                outcome = self._extract_one_tile(
+                    index, tile, source, page_id, page_number, prompt, renderer_version
+                )
+                outcomes.append(outcome)
+                if outcome.render_error is not None or outcome.stop_error is not None:
+                    break
+        else:
+            workers = min(self.tile_concurrency, len(tiles_list))
+            next_idx = 0
+            in_flight: dict[Future[_TileOutcome], int] = {}
+            stop_submitting = False
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                while next_idx < len(tiles_list) and len(in_flight) < workers:
+                    future = pool.submit(
+                        self._extract_one_tile,
+                        next_idx,
+                        tiles_list[next_idx],
+                        source,
+                        page_id,
+                        page_number,
+                        prompt,
+                        renderer_version,
+                    )
+                    in_flight[future] = next_idx
+                    next_idx += 1
+                while in_flight:
+                    finished, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        in_flight.pop(future)
+                        outcome = future.result()
+                        outcomes.append(outcome)
+                        if outcome.render_error is not None or outcome.stop_error is not None:
+                            stop_submitting = True
+                    while (
+                        not stop_submitting
+                        and next_idx < len(tiles_list)
+                        and len(in_flight) < workers
+                    ):
+                        future = pool.submit(
+                            self._extract_one_tile,
+                            next_idx,
+                            tiles_list[next_idx],
+                            source,
+                            page_id,
+                            page_number,
+                            prompt,
+                            renderer_version,
+                        )
+                        in_flight[future] = next_idx
+                        next_idx += 1
+
+        outcomes.sort(key=lambda item: item.index)
+        for outcome in outcomes:
+            if outcome.record is None:
+                continue
+            assert outcome.dpi is not None
+            dpis.append(outcome.dpi)
+            evidence["tiles"].append(outcome.record)
+            usages.append(outcome.usage)
+            if outcome.content is not None:
+                offset = sum(map(len, texts)) + len(TILE_SEPARATOR) * len(texts)
+                texts.append(outcome.content)
+                outcome.record.update(
+                    outcome="completed",
+                    text_offset=offset,
+                    text_length=len(outcome.content),
+                    text_sha256=hashlib.sha256(outcome.content.encode("utf-8")).hexdigest(),
+                )
+        stopping = [
+            item
+            for item in outcomes
+            if item.render_error is not None or item.stop_error is not None
+        ]
+        if stopping:
+            first = stopping[0]
+            if first.render_error is not None:
                 if not evidence["tiles"]:
-                    raise
+                    raise first.render_error
                 # Tiles already sent were paid for: keep them as the page's partial result.
-                code = failure.code if isinstance(failure, AdapterFailure) else "IMAGE_RENDER_ERROR"
+                code = (
+                    first.render_error.code
+                    if isinstance(first.render_error, AdapterFailure)
+                    else "IMAGE_RENDER_ERROR"
+                )
                 raise AdapterFailure(code, partial_result=result()) from None
-            dpis.append(dpi)
-            atomic_bytes(artifact, jpeg)
-            record = {
-                "tile_id": tile["tile_id"],
-                "outcome": "failed",
-                "failure_code": None,
-                **_image_record(f"evidence/{artifact.name}", jpeg, crop, arguments),
-                "model": None,
-                "provider": None,
-                "text_offset": None,
-                "text_length": None,
-                "text_sha256": None,
-            }
-            evidence["tiles"].append(record)
-            try:
-                response = self._post(self._request_body(prompt, jpeg))
-            except AdapterFailure as failure:
-                usages.append(None)
-                record["failure_code"] = failure.code
-                if failure.code in _STOPS_A_PAGE:
-                    raise AdapterFailure(
-                        failure.code, http_status=failure.http_status, partial_result=result()
-                    ) from None
-                continue
-            usages.append(response.get("usage"))
-            record["model"] = _text(response.get("model"))
-            record["provider"] = _text(response.get("provider"))
-            content, failure_code = _reading(response)
-            # A tile where the layout found nothing may be blank; without a layout it is unknown.
-            if (
-                failure_code == "MODEL_EMPTY_RESPONSE"
-                and self.tiles["layout"] is not None
-                and not tile["layout_items"]
-            ):
-                failure_code = None
-            if failure_code is not None:
-                record["failure_code"] = failure_code
-                continue
-            offset = sum(map(len, texts)) + len(TILE_SEPARATOR) * len(texts)
-            texts.append(content)
-            record.update(
-                outcome="completed",
-                text_offset=offset,
-                text_length=len(content),
-                text_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            )
+            assert first.stop_error is not None
+            raise AdapterFailure(
+                first.stop_error.code,
+                http_status=first.stop_error.http_status,
+                partial_result=result(),
+            ) from None
         if len({tile["model"] for tile in evidence["tiles"] if tile["model"] is not None}) > 1:
             raise AdapterFailure("MODEL_INVALID_RESPONSE", partial_result=result())
         if not any(text.strip() for text in texts):
