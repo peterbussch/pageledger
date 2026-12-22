@@ -298,3 +298,85 @@ def test_budget_limited_batch_still_pauses_at_exact_limit(
     assert resumed["status"] == "completed"
     assert read_record(out_dir / "job.json")["usage"]["image_calls"] == 6
     assert verify_job(out_dir)["status"] == "pass"
+
+
+def test_budget_limited_batch_scales_linearly_across_page_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    from pageledger import document_report, processing_policy
+    from pageledger.processing import process, verify_job
+
+    def _run_for(page_count: int) -> dict[str, int]:
+        run_root = tmp_path / f"n-{page_count}"
+        run_root.mkdir()
+        source = run_root / "doc.txt"
+        source.write_text(
+            "\f".join(f"Page {i} text" for i in range(1, page_count + 1)), encoding="utf-8"
+        )
+
+        def _load(name: str, options=None):
+            if name == "blank_text":
+                return _BudgetBlankTextAdapter()
+            if name == "metered_image":
+                adapter = _BudgetMeteredImageAdapter((options or {}).get("evidence_dir"))
+                adapter.tokens_per_page = 10
+                adapter.cost_per_page = 0.01
+                return adapter
+            raise AssertionError(f"Unexpected adapter {name}")
+
+        cfg = run_root / "config.yml"
+        cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": "0.1",
+                    "taxonomy": {"page_types": {"prose": {"default_action": "transcribe_text"}}},
+                    "processing": {
+                        "local_text": {"adapter": "blank_text"},
+                        "local_ocr": {"adapter": "blank_text"},
+                        "image": {"adapter": "metered_image"},
+                        "batch": {"pages": 4, "concurrent": 2},
+                        "limits": {
+                            "max_image_pages": page_count,
+                            "max_attempt_pages": page_count * 4,
+                            "max_tokens": 100_000,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        counts = {"report": 0, "assess_page": 0}
+        orig_report = document_report.write_document_report
+        orig_assess = processing_policy.assess_page
+
+        def _count_report(*a, **kw):
+            counts["report"] += 1
+            return orig_report(*a, **kw)
+
+        def _count_assess(*a, **kw):
+            counts["assess_page"] += 1
+            return orig_assess(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("pageledger.runner.load_adapter", _load)
+            mp.setattr(document_report, "write_document_report", _count_report)
+            mp.setattr(processing_policy, "assess_page", _count_assess)
+            out_dir = run_root / "job"
+            res = process(source=source, config_path=cfg, out_dir=out_dir)
+            assert res["status"] == "completed"
+            assert verify_job(out_dir)["status"] == "pass"
+        return counts
+
+    counts_8 = _run_for(8)
+    counts_16 = _run_for(16)
+    # Exact 2.0x linear scaling on assess_page (O(N^2) would be ~3.8x).
+    assert counts_16["assess_page"] == counts_8["assess_page"] * 2, (
+        f"Expected exact 2x linear assess_page scaling, got {counts_8} -> {counts_16}"
+    )
+    # Batched publish cadence scales at most linearly (ceiling effects allowed).
+    assert counts_16["report"] <= counts_8["report"] * 2, (
+        f"Expected <= 2x report rebuild scaling, got {counts_8} -> {counts_16}"
+    )
