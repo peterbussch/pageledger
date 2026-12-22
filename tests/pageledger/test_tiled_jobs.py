@@ -31,7 +31,9 @@ from pageledger.processing import (
 from pageledger.tiling import project_witness
 
 pytest.importorskip("pypdf")  # a document job reads the PDF's page list with it
-pytestmark = pytest.mark.skipif(shutil.which("pdfinfo") is None, reason="needs pdfinfo")
+# A module that imports ``tiled_job`` does not inherit this mark: put it on each test there that tiles.
+needs_pdfinfo = pytest.mark.skipif(shutil.which("pdfinfo") is None, reason="needs pdfinfo")
+pytestmark = needs_pdfinfo
 
 WIDTH, HEIGHT = 612, 792
 COLUMNS, LINES = 3, 40

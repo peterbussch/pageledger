@@ -16,7 +16,11 @@ from test_processing import (  # noqa: F401  (setup is a fixture)
     launch,
     setup,
 )
-from test_tiled_jobs import _timing_out, tiled_job  # noqa: F401  (tiled_job is a fixture)
+from test_tiled_jobs import (  # noqa: F401  (tiled_job is a fixture)
+    _timing_out,
+    needs_pdfinfo,
+    tiled_job,
+)
 
 from pageledger import processing
 from pageledger.adapters import ADAPTER_FAILURE_CODES, AdapterFailure
@@ -339,6 +343,7 @@ def test_retry_failed_does_not_ask_again_for_a_page_a_person_reviewed(
     assert verify_job(setup[2])["status"] == "pass"
 
 
+@needs_pdfinfo
 def test_retry_failed_does_not_buy_again_the_tiles_of_a_page_partly_read(
     tiled_job,  # noqa: F811
     monkeypatch,
@@ -361,6 +366,7 @@ def test_retry_failed_does_not_buy_again_the_tiles_of_a_page_partly_read(
     assert len(log.read_text().splitlines()) == rendered
 
 
+@needs_pdfinfo
 def test_retry_failed_reads_again_a_tiled_page_none_of_whose_tiles_was_read(
     tiled_job,  # noqa: F811
     monkeypatch,
