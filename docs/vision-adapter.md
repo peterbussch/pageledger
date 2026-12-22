@@ -165,7 +165,13 @@ capability `page_tiles`. It renders each planned box with
 in `max_image_side` (never above the page image's own resolution), checks that
 the image has the size asked for, and sends it as its own request with the
 same prompt. The reading is the tiles' texts joined by line breaks, and the
-evidence is one `page_tiles` record of every tile image sent.
+evidence is one `page_tiles` record of every tile image sent. When
+`tile_concurrency` is above 1, tiles already in flight when a page-stopping
+failure occurs finish, are **paid for**, and are retained in the partial result.
+If a worker hits HTTP 429, its retry window is shared across in-flight tile
+workers on the same adapter so siblings wait out the backoff instead of piling
+on; setting `tile_concurrency` above 4 against a remote endpoint emits a
+`UserWarning` recommending `2–4` for rate-limited APIs.
 
 ## What it records
 

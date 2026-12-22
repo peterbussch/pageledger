@@ -744,3 +744,116 @@ def test_parallel_tile_extraction_render_error_stops_new_tiles_and_keeps_in_flig
     assert [t["tile_id"] for t in partial.input_evidence["tiles"]] == ["t01"]
     validate_input_evidence(partial.input_evidence, root=run, page_number=1)
     validate_tile_text(partial.input_evidence, partial.content)
+
+
+def test_remote_tile_concurrency_above_four_emits_warning():
+    import warnings
+
+    with pytest.warns(UserWarning, match=r"tile_concurrency=8.*429"):
+        vision.VisionAdapter(
+            base_url="https://api.example.com/v1",
+            model="m",
+            allow_remote=True,
+            tile_concurrency=8,
+        )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        vision.VisionAdapter(
+            base_url="https://api.example.com/v1",
+            model="m",
+            allow_remote=True,
+            tile_concurrency=4,
+        )
+        vision.VisionAdapter(
+            base_url="http://127.0.0.1:9/v1",
+            model="m",
+            tile_concurrency=16,
+        )
+    assert not caught
+
+
+def test_parallel_tile_429_shares_backoff_window_across_workers(monkeypatch):
+    import email.message
+    import io
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+    )
+    lock = threading.Lock()
+    first_429_at: list[float] = []
+    w2_open_at: list[float] = []
+    saw_429 = threading.Event()
+    calls = {"n": 0}
+    errors: list[BaseException] = []
+
+    class _FakeResponse:
+        def __init__(self, payload: dict) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+            self._pos = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read1(self, size: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            chunk = self._data[self._pos : None if size < 0 else self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+        read = read1
+
+    class _FakeOpener:
+        def open(self, request, timeout=None):
+            tag = json.loads(request.data.decode("utf-8"))["messages"][0]["content"]
+            now = time.monotonic()
+            with lock:
+                calls["n"] += 1
+                if tag == "w1" and not first_429_at:
+                    first_429_at.append(now)
+                    saw_429.set()
+                    hdrs = email.message.Message()
+                    hdrs["Retry-After"] = "0.12"
+                    raise urllib.error.HTTPError(
+                        request.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"")
+                    )
+                if tag == "w2":
+                    w2_open_at.append(now)
+            return _FakeResponse(reply(f"ok-{tag}"))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+
+    def _run(tag: str) -> None:
+        try:
+            if tag == "w2":
+                assert saw_429.wait(timeout=5)
+                time.sleep(0.01)
+            body = json.dumps({"messages": [{"role": "user", "content": tag}]}).encode("utf-8")
+            res = adapter._post(body)
+            assert res["choices"][0]["message"]["content"] == f"ok-{tag}"
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run, args=("w1",))
+    t2 = threading.Thread(target=_run, args=("w2",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert not errors
+    assert len(first_429_at) == 1
+    assert len(w2_open_at) == 1
+    elapsed = w2_open_at[0] - first_429_at[0]
+    assert elapsed >= 0.08, (
+        f"Expected sibling worker to wait out 429 window, elapsed={elapsed:.3f}s"
+    )

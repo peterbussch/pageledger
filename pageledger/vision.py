@@ -12,10 +12,12 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import timezone
@@ -294,8 +296,17 @@ class VisionAdapter:
                 raise ValueError("vision tiles were planned for another max_image_side")
         if type(tile_concurrency) is not int or not 1 <= tile_concurrency <= 16:
             raise ValueError("vision tile_concurrency must be an integer from 1 to 16")
+        if remote and tile_concurrency > 4:
+            warnings.warn(
+                f"vision tile_concurrency={tile_concurrency} against a remote endpoint may trigger "
+                "provider rate limits (HTTP 429); consider 2-4 for rate-limited APIs",
+                UserWarning,
+                stacklevel=2,
+            )
         self.tiles = tiles
         self.tile_concurrency = tile_concurrency
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_until = 0.0
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.env_key = env_key
@@ -727,6 +738,29 @@ class VisionAdapter:
             raise ValueError("The vision prompt is too long to send with a page image")
         return body
 
+    def _wait_for_rate_limit(self, deadline: float, slept_until: float) -> float:
+        if self.tile_concurrency <= 1:
+            return slept_until
+        with self._rate_limit_lock:
+            until = self._rate_limit_until
+        if until <= slept_until:
+            return slept_until
+        now = time.monotonic()
+        remaining = until - now
+        if remaining <= 0:
+            return until
+        if now + remaining >= deadline:
+            raise AdapterFailure("MODEL_TIMEOUT")
+        time.sleep(remaining)
+        return until
+
+    def _record_rate_limit_backoff(self, delay: float) -> float:
+        target = time.monotonic() + max(0.0, delay)
+        with self._rate_limit_lock:
+            if target > self._rate_limit_until:
+                self._rate_limit_until = target
+            return self._rate_limit_until
+
     def _post(self, body: bytes) -> dict[str, Any]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if self.env_key is not None:
@@ -740,7 +774,9 @@ class VisionAdapter:
         # Neither a redirect nor a proxy from the environment may carry the key elsewhere.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         deadline = time.monotonic() + self.timeout_seconds
+        slept_until = 0.0
         for attempt in range(3):
+            slept_until = self._wait_for_rate_limit(deadline, slept_until)
             try:
                 with opener.open(
                     request, timeout=max(0.001, deadline - time.monotonic())
@@ -768,6 +804,8 @@ class VisionAdapter:
                         delay = float(2**attempt)
                     delay = max(0.0, delay)
                 if status == 429 and attempt < 2 and delay < min(60, deadline - time.monotonic()):
+                    if self.tile_concurrency > 1:
+                        slept_until = max(slept_until, self._record_rate_limit_backoff(delay))
                     time.sleep(delay)
                     continue
                 if status in {401, 403}:
