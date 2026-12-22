@@ -120,3 +120,181 @@ def test_session_cache_verified_stage_checks_config_sha256(
         cache.put_verified_stage("stage-1", child, "sha-a", attempts)
         got = cache.get_verified_stage("stage-1", child, "sha-a" if same_config else "sha-b")
         assert (got is not None) is same_config
+
+
+from test_image_evidence import image_descriptor  # noqa: E402
+
+from pageledger.adapters import ExtractionResult, TextAdapter  # noqa: E402
+
+
+class _BudgetBlankTextAdapter(TextAdapter):
+    name = "blank_text"
+    capabilities = ("local",)
+
+    def extract(self, _source, *, page_id, page_number, action, prompt=None):
+        return ExtractionResult("", "text", None, "stub-text", [], {"pages": 1})
+
+
+class _BudgetMeteredImageAdapter(TextAdapter):
+    name = "metered_image"
+    capabilities = ("generative", "page_image")
+    tokens_per_page = 10
+    cost_per_page = 0.01
+
+    def __init__(self, evidence_dir: str | None) -> None:
+        self.evidence_dir = evidence_dir
+
+    def extract(self, _source, *, page_id, page_number, action, prompt=None):
+        assert self.evidence_dir is not None
+        evidence = image_descriptor(
+            Path(self.evidence_dir).parent, _source, page_number, prompt or ""
+        )
+        return ExtractionResult(
+            f"Read page {page_number}",
+            "text",
+            None,
+            "gemini-test-returned",
+            [],
+            {"pages": 1, "tokens": self.tokens_per_page, "cost_usd": self.cost_per_page},
+            input_evidence=evidence,
+        )
+
+
+@pytest.mark.parametrize("limit_key,limit_val", [("max_tokens", 10_000), ("max_cost_usd", 100.0)])
+def test_budget_limited_batch_avoids_quadratic_refresh_and_report_rebuilds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit_key: str, limit_val: int | float
+) -> None:
+    import yaml
+
+    from pageledger import document_report, processing
+    from pageledger.checkpoint import read_record
+    from pageledger.processing import _batching, process, verify_job
+
+    total_pages = 12
+    source = tmp_path / "doc.txt"
+    source.write_text(
+        "\f".join(f"Page {i} text" for i in range(1, total_pages + 1)), encoding="utf-8"
+    )
+
+    def _load(name: str, options=None):
+        if name == "blank_text":
+            return _BudgetBlankTextAdapter()
+        if name == "metered_image":
+            adapter = _BudgetMeteredImageAdapter((options or {}).get("evidence_dir"))
+            adapter.tokens_per_page = 10
+            adapter.cost_per_page = 0.01
+            return adapter
+        raise AssertionError(f"Unexpected adapter {name}")
+
+    monkeypatch.setattr("pageledger.runner.load_adapter", _load)
+
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "0.1",
+                "taxonomy": {"page_types": {"prose": {"default_action": "transcribe_text"}}},
+                "processing": {
+                    "local_text": {"adapter": "blank_text"},
+                    "local_ocr": {"adapter": "blank_text"},
+                    "image": {"adapter": "metered_image"},
+                    "batch": {"pages": 4, "concurrent": 2},
+                    "limits": {
+                        "max_image_pages": total_pages,
+                        "max_attempt_pages": total_pages * 4,
+                        limit_key: limit_val,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counts = {"report": 0, "assessed_pages": 0}
+    orig_report = document_report.write_document_report
+    orig_assess_pages = processing._assess_pages
+
+    def _count_report(*a, **kw):
+        counts["report"] += 1
+        return orig_report(*a, **kw)
+
+    def _count_assess_pages(job, root, target_pages, **kw):
+        pages_list = list(target_pages)
+        counts["assessed_pages"] += len(pages_list)
+        return orig_assess_pages(job, root, pages_list, **kw)
+
+    monkeypatch.setattr(document_report, "write_document_report", _count_report)
+    monkeypatch.setattr(processing, "_assess_pages", _count_assess_pages)
+
+    out_dir = tmp_path / "job"
+    res = process(source=source, config_path=cfg, out_dir=out_dir)
+    assert res["status"] == "completed"
+    job = read_record(out_dir / "job.json")
+    assert _batching(job, "image") == (1, 1)
+    # Across 3 stages with 12 pages published every 4 pages -> far fewer than per-page rebuilds.
+    assert counts["report"] <= 10, f"Expected batched publish cadence, got {counts['report']}"
+    # Linear O(N) page assessments (2 initial full refreshes + 3 stages * N pages) instead of O(N^2).
+    assert counts["assessed_pages"] <= total_pages * 5, (
+        f"Expected O(N) page assessments, got {counts['assessed_pages']}"
+    )
+    assert verify_job(out_dir)["status"] == "pass"
+
+
+def test_budget_limited_batch_still_pauses_at_exact_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    from pageledger.checkpoint import read_record
+    from pageledger.processing import process, resume_job, verify_job
+
+    source = tmp_path / "doc.txt"
+    source.write_text("\f".join(f"Page {i} text" for i in range(1, 7)), encoding="utf-8")
+
+    def _load(name: str, options=None):
+        if name == "blank_text":
+            return _BudgetBlankTextAdapter()
+        if name == "metered_image":
+            adapter = _BudgetMeteredImageAdapter((options or {}).get("evidence_dir"))
+            adapter.tokens_per_page = 25
+            adapter.cost_per_page = 0.10
+            return adapter
+        raise AssertionError(f"Unexpected adapter {name}")
+
+    monkeypatch.setattr("pageledger.runner.load_adapter", _load)
+
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "0.1",
+                "taxonomy": {"page_types": {"prose": {"default_action": "transcribe_text"}}},
+                "processing": {
+                    "local_text": {"adapter": "blank_text"},
+                    "local_ocr": {"adapter": "blank_text"},
+                    "image": {"adapter": "metered_image"},
+                    "batch": {"pages": 4, "concurrent": 2},
+                    "limits": {
+                        "max_image_pages": 6,
+                        "max_attempt_pages": 30,
+                        "max_tokens": 50,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "job"
+    paused = process(source=source, config_path=cfg, out_dir=out_dir)
+    assert paused["status"] == "paused_budget"
+    job = read_record(out_dir / "job.json")
+    assert job["halt_reason"] == "budget:max_tokens"
+    assert job["usage"]["image_calls"] == 2
+    assert job["usage"]["tokens"] == 50
+    assert verify_job(out_dir)["status"] == "pass"
+
+    resumed = resume_job(out_dir, raise_limits={"max_tokens": 500})
+    assert resumed["status"] == "completed"
+    assert read_record(out_dir / "job.json")["usage"]["image_calls"] == 6
+    assert verify_job(out_dir)["status"] == "pass"

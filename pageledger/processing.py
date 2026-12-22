@@ -80,6 +80,9 @@ from .verify import (
 # set by process() and resume_job() for the calls they make on this thread.
 Progress = Callable[[dict], None]
 _progress: ContextVar[Progress | None] = ContextVar("pageledger_progress", default=None)
+_incremental_stages: ContextVar[list[dict] | None] = ContextVar(
+    "pageledger_incremental_stages", default=None
+)
 
 
 def _tell(event: dict) -> None:
@@ -1219,10 +1222,331 @@ def _bind_child_manifest(stage: dict, child: Path, *, record: bool) -> None:
         stage["manifest_sha256"] = sha256
 
 
-def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: bool = True) -> None:
-    """Rebuild the job index from validated durable child evidence before scheduling."""
+def _load_stage_attempts(
+    job: dict,
+    root: Path,
+    stage: dict,
+    pages: dict[str, dict],
+    *,
+    materialize: bool,
+    verified_hashes: dict[str, str],
+    verified_image_metadata: dict[str, tuple[int, str, tuple[int, int]]],
+    cache: Any,
+) -> tuple[list[dict[str, Any]], bool] | None:
+    child = _safe(root, stage["run_path"])
+    if stage["status"] == "not_started":
+        # It stopped before its page plan was durable, so it read and sent nothing.
+        if (child / "checkpoint.json").exists():
+            raise ValueError(f"Stage {stage['stage_id']} is recorded as never started")
+        return None
+    if not child.exists():
+        if stage["status"] not in {"planned", "running"}:
+            raise ValueError("Completed child run is missing")
+        return None
+    _bind_child_manifest(stage, child, record=materialize)
+    if cache is not None and stage["status"] == "completed":
+        cached_attempts = cache.get_verified_stage(stage["stage_id"], child, stage["config_sha256"])
+        if cached_attempts is not None:
+            return cached_attempts, True
+    if not (child / "checkpoint.json").exists():
+        if stage["status"] == "completed":
+            raise ValueError("Completed child recovery plan is missing")
+        stage["status"] = "halted"
+        # A child that raised before its plan was durable keeps the reason recorded
+        # then, so verification rebuilds the report the job published.
+        if not str(job.get("halt_reason")).startswith(f"attempt_stopped:{stage['stage_id']}:"):
+            job.update(
+                status="halted",
+                halt_reason="initialization_incomplete",
+                next_action="Inspect the retained incomplete initialization before starting a new job; no calls were scheduled without a durable plan.",
+            )
+        return None
+    # The shared source is checked once (above, or by verify_job when only reading);
+    # bind each child's claims to it without rereading the input for every attempt.
+    with _use_image_metadata(verified_image_metadata):
+        checkpoint = _stage_checkpoint(job, root, stage)
+    identity = checkpoint.job
+    assert identity is not None
+    if identity["config_sha256"] != stage["config_sha256"]:
+        raise ValueError("Child run configuration disagrees with document job")
+    sources = identity["inputs"]
+    # Content is the identity: a child started after the original moved
+    # records the path it actually read, found through the source index.
+    if (
+        len(sources) != 1
+        or sources[0]["sha256"] != job["source"]["sha256"]
+        or sources[0]["page_count"] != job["source"]["page_count"]
+        or set(checkpoint.records) != {_page_id(n) for n in stage["pages"]}
+    ):
+        raise ValueError("Child run source/page identity disagrees with document job")
+    spread = job["source"].get("spread_split")
+    spread_input = sources[0].get("spread_split")
+    if spread is not None:
+        expected_rows = [spread["pages"][number - 1] for number in stage["pages"]]
+        if (
+            not isinstance(spread_input, dict)
+            or spread_input.get("sha256") != spread["sha256"]
+            or spread_input.get("pages") != expected_rows
+        ):
+            raise ValueError("Child run spread map disagrees with document job")
+    elif "spread_split" in sources[0]:
+        raise ValueError("Child run has an unexpected spread map")
+    if (child / "manifest.json").exists():
+        with _use_file_hashes(verified_hashes), _use_image_metadata(verified_image_metadata):
+            verification = verify_run(child, check_external_sources=False)
+        if verification["status"] != "pass":
+            raise ValueError("Child run verification failed")
+        if spread is not None:
+            # The manifest is the stage's portable record of the same rows; a stage
+            # run verified alone cannot know which map they belong to.
+            declared = json.loads((child / "manifest.json").read_bytes()).get("inputs")
+            entry = declared[0] if isinstance(declared, list) and len(declared) == 1 else {}
+            if not isinstance(entry, dict) or entry.get("spread_split") != spread_input:
+                raise ValueError("Child run spread map disagrees with document job")
+    stage_attempts: list[dict[str, Any]] = []
+    stage_clean = True
+    for page_id, record in checkpoint.records.items():
+        state = record["state"]
+        if state == "pending":
+            continue
+        outcome = "outcome_unknown" if state == "started" else state
+        result = record.get("result", record.get("partial_result", {}))
+        content = result.get("content", "")
+        text = (
+            content
+            if isinstance(content, str)
+            else json.dumps(content, ensure_ascii=False, allow_nan=False)
+        )
+        completion = record.get("completion", {})
+        provenance = completion.get("provenance", {})
+        raw = provenance.get("result", {})
+        artifact = f"{stage['run_path']}/{raw['raw_artifact']}" if raw else None
+        raw_sha = raw.get("raw_sha256")
+        if state == "failed" and result:
+            partial = f"partials/{stage['stage_id']}-{page_id}.txt"
+            target = _safe(root, partial)
+            encoded = text.encode("utf-8")
+            if not target.exists():
+                if not materialize:
+                    raise ValueError("Retained partial text is missing")
+                target.parent.mkdir(exist_ok=True)
+                atomic_bytes(target, encoded)
+            elif target.read_bytes() != encoded:
+                raise ValueError("Retained partial text changed")
+            artifact, raw_sha = partial, file_digest(target)
+        signals = structural_signals(
+            text,
+            result_format=result.get("format"),
+            confidence_detail=result.get("confidence_detail"),
+        )
+        classification = asdict(
+            classify_signals(
+                signals,
+                merge_classify_thresholds(None),
+                pdf_embedded_text_probe=stage["stage"] == "local_text" and _pdf_like(job["source"]),
+            )
+        )
+        attempt = {
+            "attempt_id": f"{stage['stage_id']}:{page_id}",
+            "stage": stage["stage"],
+            "run_path": stage["run_path"],
+            "run_id": identity["run_id"],
+            "page_id": page_id,
+            "page_number": pages[page_id]["page_number"],
+            "source_sha256": job["source"]["sha256"],
+            "outcome": outcome,
+            "raw_artifact": artifact,
+            "raw_sha256": raw_sha,
+            "format": result.get("format"),
+            "text": text,
+            "warnings": completion.get("quality", {}).get("warnings", result.get("warnings", [])),
+            "classification": classification,
+            "alignment": completion.get("alignment"),
+            "usage": result.get("usage", {}),
+            "failure": record.get("error"),
+            "input_evidence": result.get("input_evidence"),
+        }
+        if job.get("hold_policy") in HOLD_POLICIES:
+            attempt["adapter_capabilities"] = provenance.get("extractor", {}).get(
+                "capabilities", []
+            )
+        # A layout counts once its run has bound it: a completed page's provenance hashes it.
+        if state == "completed" and result.get("layout") is not None:
+            attempt["layout_sha256"] = provenance["layout_sha256"]
+        if (
+            stage["stage"] in IMAGE_STAGES
+            and state == "completed"
+            and result.get("input_evidence") is None
+        ):
+            attempt["outcome"] = "failed"
+            attempt["failure"] = {
+                "type": "EvidenceError",
+                "code": "IMAGE_EVIDENCE_REQUIRED",
+                "http_status": None,
+                "cost_usd": result.get("usage", {}).get("cost_usd"),
+            }
+            stage_clean = False
+            job.update(
+                status="halted",
+                halt_reason="image_evidence_missing",
+                next_action="Inspect the image adapter: completed image calls require bound input evidence.",
+            )
+        if state != "completed":
+            stage_clean = False
+        stage_attempts.append(attempt)
+    if cache is not None and stage["status"] == "completed" and stage_clean:
+        cache.put_verified_stage(stage["stage_id"], child, stage["config_sha256"], stage_attempts)
+    return stage_attempts, stage_clean
+
+
+def _assess_pages(
+    job: dict,
+    root: Path,
+    target_pages: Iterable[dict],
+    *,
+    materialize: bool,
+    contested_before: dict[str, dict | None],
+) -> None:
     from .processing_policy import assess_page
 
+    holds = warning_holds(job)
+    escalate_on, roughness_of, rough_below = _escalation(job)
+    contest = _contester(job, root)
+    ladder_policy = job.get("hold_policy") in processing_policy.LADDER_POLICIES
+    for page in target_pages:
+        if job.get("hold_policy") in HOLD_POLICIES:
+            page["comparisons"] = _build_comparisons(
+                page["attempts"],
+                marks=job.get("hold_policy") in processing_policy.MARKED_WORD_POLICIES,
+            )
+        else:
+            page.pop("comparisons", None)
+        page.update(
+            assess_page(
+                page,
+                page["review"],
+                holds_for=holds,
+                # Only jobs written under the current policy clear a blank hold this way.
+                text_refutes_blank=job.get("hold_policy")
+                in processing_policy.BLANK_REFUTING_POLICIES,
+                layer_outvoted=ladder_policy,
+                reader_coverage=ladder_policy,
+                ocr_layer_climbs=ladder_policy,
+                corroborate=ladder_policy,
+                witnesses=job.get("hold_policy") in processing_policy.WITNESS_POLICIES,
+                configured=tuple(n for n in ladder(job["policy"]) if job["policy"][n] is not None),
+                escalate_on=escalate_on,
+                roughness=roughness_of,
+                rough_below=rough_below,
+                contest=contest,
+                stages=ladder(job["policy"]),
+            )
+        )
+        result = page.pop("contested", None)
+        if result is not None:
+            _retain_contested(root, page, result, materialize, contested_before[page["page_id"]])
+
+
+def _recompute_usage(job: dict) -> dict[str, Any]:
+    attempts = [attempt for page in job["pages"] for attempt in page["attempts"]]
+    paid = [
+        a
+        for a in attempts
+        if a["stage"] in {"image", "second_opinion"}
+        and not (
+            a["outcome"] == "failed"
+            and (a.get("failure") or {}).get("code") == "MODEL_AUTH"
+            and _nothing_read(a)
+        )
+    ]
+    token_values = [a["usage"].get("tokens") for a in attempts]
+    cost_values = [a["usage"].get("cost_usd") for a in attempts]
+    paid_costs = [a["usage"].get("cost_usd") for a in paid]
+    paid_tokens = [a["usage"].get("tokens") for a in paid]
+    known_cost = round(sum(c for c in cost_values if c is not None), 12)
+    return {
+        "attempt_pages": len(attempts),
+        "image_calls": len(paid),
+        # Present only in jobs with a local reader, which keeps its own budget.
+        **(
+            {"local_image_calls": sum(a["stage"] == "local_image" for a in attempts)}
+            if "local_image" in job["policy"]
+            else {}
+        ),
+        # Present only in jobs that read pages in tiles: one request per tile sent.
+        **({"image_requests": sum(map(_requests, paid))} if job["policy"].get("tiling") else {}),
+        "tokens": sum(t for t in token_values if t is not None),
+        "tokens_known": all(t is not None for t in token_values),
+        "cost_usd": known_cost if all(c is not None for c in cost_values) else None,
+        "known_cost_usd": known_cost,
+        "cost_known": all(c is not None for c in cost_values),
+        "paid_cost_known": all(c is not None for c in paid_costs),
+        "paid_tokens_known": all(t is not None for t in paid_tokens),
+    }
+
+
+def _refresh_incremental(job: dict, root: Path, done_stages: list[dict]) -> None:
+    """Update only pages touched by newly completed stages; fall back to full _refresh on anomalies."""
+    cache = current_session_cache()
+    if cache is None or not done_stages or any(s["status"] != "completed" for s in done_stages):
+        _refresh(job, root)
+        return
+    _check_source(job)
+    pages = {p["page_id"]: p for p in job["pages"]}
+    stages_by_id = {stage["stage_id"]: stage for stage in job["stages"]}
+    touched_ids: set[str] = set()
+    new_attempts: list[dict[str, Any]] = []
+    for stage in done_stages:
+        loaded = _load_stage_attempts(
+            job,
+            root,
+            stage,
+            pages,
+            materialize=True,
+            verified_hashes={},
+            verified_image_metadata={},
+            cache=cache,
+        )
+        if loaded is None:
+            _refresh(job, root)
+            return
+        stage_attempts, stage_clean = loaded
+        if not stage_clean or job["status"] == "halted":
+            _refresh(job, root)
+            return
+        for attempt in stage_attempts:
+            pid = attempt["page_id"]
+            page = pages[pid]
+            page["attempts"] = [
+                existing
+                for existing in page["attempts"]
+                if existing["attempt_id"] != attempt["attempt_id"]
+            ]
+            page["attempts"].append(attempt)
+            touched_ids.add(pid)
+            new_attempts.append(attempt)
+    if job["policy"].get("tiling"):
+        for attempt in new_attempts:
+            stage = stages_by_id[attempt["attempt_id"].split(":")[0]]
+            if "tiles" in stage:
+                _check_tiled_attempt(job, root, pages[attempt["page_id"]], attempt, stage)
+    touched_pages = [pages[pid] for pid in sorted(touched_ids)]
+    contested_before: dict[str, dict | None] = {}
+    for page in touched_pages:
+        page["review_reasons"] = []
+        contested_before[page["page_id"]] = page.pop("contested", None)
+        page.pop("edition", None)
+    _assess_pages(job, root, touched_pages, materialize=True, contested_before=contested_before)
+    job["usage"] = _recompute_usage(job)
+
+
+def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: bool = True) -> None:
+    """Rebuild the job index from validated durable child evidence before scheduling."""
+    inc_stages = _incremental_stages.get()
+    if inc_stages is not None and materialize and check_source:
+        _incremental_stages.set(None)
+        _refresh_incremental(job, root, inc_stages)
+        return
     if materialize and check_source:
         _check_source(job)
     pages = {p["page_id"]: p for p in job["pages"]}
@@ -1265,179 +1589,21 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
             verified_hashes = _parallel_file_hashes(hash_paths)
             verified_image_metadata = _parallel_image_metadata(image_paths)
     for stage in job["stages"]:
-        child = _safe(root, stage["run_path"])
-        if stage["status"] == "not_started":
-            # It stopped before its page plan was durable, so it read and sent nothing.
-            if (child / "checkpoint.json").exists():
-                raise ValueError(f"Stage {stage['stage_id']} is recorded as never started")
+        loaded = _load_stage_attempts(
+            job,
+            root,
+            stage,
+            pages,
+            materialize=materialize,
+            verified_hashes=verified_hashes,
+            verified_image_metadata=verified_image_metadata,
+            cache=cache,
+        )
+        if loaded is None:
             continue
-        if not child.exists():
-            if stage["status"] not in {"planned", "running"}:
-                raise ValueError("Completed child run is missing")
-            continue
-        _bind_child_manifest(stage, child, record=materialize)
-        if cache is not None and stage["status"] == "completed":
-            cached_attempts = cache.get_verified_stage(
-                stage["stage_id"], child, stage["config_sha256"]
-            )
-            if cached_attempts is not None:
-                for attempt in cached_attempts:
-                    pages[attempt["page_id"]]["attempts"].append(attempt)
-                continue
-        if not (child / "checkpoint.json").exists():
-            if stage["status"] == "completed":
-                raise ValueError("Completed child recovery plan is missing")
-            stage["status"] = "halted"
-            # A child that raised before its plan was durable keeps the reason recorded
-            # then, so verification rebuilds the report the job published.
-            if not str(job.get("halt_reason")).startswith(f"attempt_stopped:{stage['stage_id']}:"):
-                job.update(
-                    status="halted",
-                    halt_reason="initialization_incomplete",
-                    next_action="Inspect the retained incomplete initialization before starting a new job; no calls were scheduled without a durable plan.",
-                )
-            continue
-        # The shared source is checked once (above, or by verify_job when only reading);
-        # bind each child's claims to it without rereading the input for every attempt.
-        with _use_image_metadata(verified_image_metadata):
-            checkpoint = _stage_checkpoint(job, root, stage)
-        identity = checkpoint.job
-        assert identity is not None
-        if identity["config_sha256"] != stage["config_sha256"]:
-            raise ValueError("Child run configuration disagrees with document job")
-        sources = identity["inputs"]
-        # Content is the identity: a child started after the original moved
-        # records the path it actually read, found through the source index.
-        if (
-            len(sources) != 1
-            or sources[0]["sha256"] != job["source"]["sha256"]
-            or sources[0]["page_count"] != job["source"]["page_count"]
-            or set(checkpoint.records) != {_page_id(n) for n in stage["pages"]}
-        ):
-            raise ValueError("Child run source/page identity disagrees with document job")
-        spread = job["source"].get("spread_split")
-        if spread is not None:
-            spread_input = sources[0].get("spread_split")
-            expected_rows = [spread["pages"][number - 1] for number in stage["pages"]]
-            if (
-                not isinstance(spread_input, dict)
-                or spread_input.get("sha256") != spread["sha256"]
-                or spread_input.get("pages") != expected_rows
-            ):
-                raise ValueError("Child run spread map disagrees with document job")
-        elif "spread_split" in sources[0]:
-            raise ValueError("Child run has an unexpected spread map")
-        if (child / "manifest.json").exists():
-            with _use_file_hashes(verified_hashes), _use_image_metadata(verified_image_metadata):
-                verification = verify_run(child, check_external_sources=False)
-            if verification["status"] != "pass":
-                raise ValueError("Child run verification failed")
-            if spread is not None:
-                # The manifest is the stage's portable record of the same rows; a stage
-                # run verified alone cannot know which map they belong to.
-                declared = json.loads((child / "manifest.json").read_bytes()).get("inputs")
-                entry = declared[0] if isinstance(declared, list) and len(declared) == 1 else {}
-                if not isinstance(entry, dict) or entry.get("spread_split") != spread_input:
-                    raise ValueError("Child run spread map disagrees with document job")
-        stage_attempts: list[dict[str, Any]] = []
-        stage_clean = True
-        for page_id, record in checkpoint.records.items():
-            state = record["state"]
-            if state == "pending":
-                continue
-            outcome = "outcome_unknown" if state == "started" else state
-            result = record.get("result", record.get("partial_result", {}))
-            content = result.get("content", "")
-            text = (
-                content
-                if isinstance(content, str)
-                else json.dumps(content, ensure_ascii=False, allow_nan=False)
-            )
-            completion = record.get("completion", {})
-            provenance = completion.get("provenance", {})
-            raw = provenance.get("result", {})
-            artifact = f"{stage['run_path']}/{raw['raw_artifact']}" if raw else None
-            raw_sha = raw.get("raw_sha256")
-            if state == "failed" and result:
-                partial = f"partials/{stage['stage_id']}-{page_id}.txt"
-                target = _safe(root, partial)
-                encoded = text.encode("utf-8")
-                if not target.exists():
-                    if not materialize:
-                        raise ValueError("Retained partial text is missing")
-                    target.parent.mkdir(exist_ok=True)
-                    atomic_bytes(target, encoded)
-                elif target.read_bytes() != encoded:
-                    raise ValueError("Retained partial text changed")
-                artifact, raw_sha = partial, file_digest(target)
-            signals = structural_signals(
-                text,
-                result_format=result.get("format"),
-                confidence_detail=result.get("confidence_detail"),
-            )
-            classification = asdict(
-                classify_signals(
-                    signals,
-                    merge_classify_thresholds(None),
-                    pdf_embedded_text_probe=stage["stage"] == "local_text"
-                    and _pdf_like(job["source"]),
-                )
-            )
-            attempt = {
-                "attempt_id": f"{stage['stage_id']}:{page_id}",
-                "stage": stage["stage"],
-                "run_path": stage["run_path"],
-                "run_id": identity["run_id"],
-                "page_id": page_id,
-                "page_number": pages[page_id]["page_number"],
-                "source_sha256": job["source"]["sha256"],
-                "outcome": outcome,
-                "raw_artifact": artifact,
-                "raw_sha256": raw_sha,
-                "format": result.get("format"),
-                "text": text,
-                "warnings": completion.get("quality", {}).get(
-                    "warnings", result.get("warnings", [])
-                ),
-                "classification": classification,
-                "alignment": completion.get("alignment"),
-                "usage": result.get("usage", {}),
-                "failure": record.get("error"),
-                "input_evidence": result.get("input_evidence"),
-            }
-            if job.get("hold_policy") in HOLD_POLICIES:
-                attempt["adapter_capabilities"] = provenance.get("extractor", {}).get(
-                    "capabilities", []
-                )
-            # A layout counts once its run has bound it: a completed page's provenance hashes it.
-            if state == "completed" and result.get("layout") is not None:
-                attempt["layout_sha256"] = provenance["layout_sha256"]
-            if (
-                stage["stage"] in IMAGE_STAGES
-                and state == "completed"
-                and result.get("input_evidence") is None
-            ):
-                attempt["outcome"] = "failed"
-                attempt["failure"] = {
-                    "type": "EvidenceError",
-                    "code": "IMAGE_EVIDENCE_REQUIRED",
-                    "http_status": None,
-                    "cost_usd": result.get("usage", {}).get("cost_usd"),
-                }
-                stage_clean = False
-                job.update(
-                    status="halted",
-                    halt_reason="image_evidence_missing",
-                    next_action="Inspect the image adapter: completed image calls require bound input evidence.",
-                )
-            if state != "completed":
-                stage_clean = False
-            pages[page_id]["attempts"].append(attempt)
-            stage_attempts.append(attempt)
-        if cache is not None and stage["status"] == "completed" and stage_clean:
-            cache.put_verified_stage(
-                stage["stage_id"], child, stage["config_sha256"], stage_attempts
-            )
+        stage_attempts, _stage_clean = loaded
+        for attempt in stage_attempts:
+            pages[attempt["page_id"]]["attempts"].append(attempt)
     if job["policy"].get("tiling"):
         stages = {stage["stage_id"]: stage for stage in job["stages"]}
         for page in pages.values():
@@ -1445,77 +1611,10 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
                 stage = stages[attempt["attempt_id"].split(":")[0]]
                 if "tiles" in stage:
                     _check_tiled_attempt(job, root, page, attempt, stage)
-    holds = warning_holds(job)
-    escalate_on, roughness_of, rough_below = _escalation(job)
-    contest = _contester(job, root)
-    ladder_policy = job.get("hold_policy") in processing_policy.LADDER_POLICIES
-    for page in pages.values():
-        if job.get("hold_policy") in HOLD_POLICIES:
-            page["comparisons"] = _build_comparisons(
-                page["attempts"],
-                marks=job.get("hold_policy") in processing_policy.MARKED_WORD_POLICIES,
-            )
-        else:
-            page.pop("comparisons", None)
-        page.update(
-            assess_page(
-                page,
-                page["review"],
-                holds_for=holds,
-                # Only jobs written under the current policy clear a blank hold this way.
-                text_refutes_blank=job.get("hold_policy")
-                in processing_policy.BLANK_REFUTING_POLICIES,
-                layer_outvoted=ladder_policy,
-                reader_coverage=ladder_policy,
-                ocr_layer_climbs=ladder_policy,
-                corroborate=ladder_policy,
-                witnesses=job.get("hold_policy") in processing_policy.WITNESS_POLICIES,
-                configured=tuple(n for n in ladder(job["policy"]) if job["policy"][n] is not None),
-                escalate_on=escalate_on,
-                roughness=roughness_of,
-                rough_below=rough_below,
-                contest=contest,
-                stages=ladder(job["policy"]),
-            )
-        )
-        result = page.pop("contested", None)
-        if result is not None:
-            _retain_contested(root, page, result, materialize, contested_before[page["page_id"]])
-    attempts = [attempt for page in pages.values() for attempt in page["attempts"]]
-    paid = [
-        a
-        for a in attempts
-        if a["stage"] in {"image", "second_opinion"}
-        and not (
-            a["outcome"] == "failed"
-            and (a.get("failure") or {}).get("code") == "MODEL_AUTH"
-            and _nothing_read(a)
-        )
-    ]
-    token_values = [a["usage"].get("tokens") for a in attempts]
-    cost_values = [a["usage"].get("cost_usd") for a in attempts]
-    paid_costs = [a["usage"].get("cost_usd") for a in paid]
-    paid_tokens = [a["usage"].get("tokens") for a in paid]
-    known_cost = round(sum(c for c in cost_values if c is not None), 12)
-    job["usage"] = {
-        "attempt_pages": len(attempts),
-        "image_calls": len(paid),
-        # Present only in jobs with a local reader, which keeps its own budget.
-        **(
-            {"local_image_calls": sum(a["stage"] == "local_image" for a in attempts)}
-            if "local_image" in job["policy"]
-            else {}
-        ),
-        # Present only in jobs that read pages in tiles: one request per tile sent.
-        **({"image_requests": sum(map(_requests, paid))} if job["policy"].get("tiling") else {}),
-        "tokens": sum(t for t in token_values if t is not None),
-        "tokens_known": all(t is not None for t in token_values),
-        "cost_usd": known_cost if all(c is not None for c in cost_values) else None,
-        "known_cost_usd": known_cost,
-        "cost_known": all(c is not None for c in cost_values),
-        "paid_cost_known": all(c is not None for c in paid_costs),
-        "paid_tokens_known": all(t is not None for t in paid_tokens),
-    }
+    _assess_pages(
+        job, root, pages.values(), materialize=materialize, contested_before=contested_before
+    )
+    job["usage"] = _recompute_usage(job)
     for index, entry in enumerate(job.get("selection_history", [])):
         before = sorted(
             set(job["selected_pages"])
@@ -2253,9 +2352,16 @@ def _execute(job: dict, root: Path, stage: dict, adapter_path: Path | None) -> b
 
 
 def _execute_stages(
-    job: dict, root: Path, stages: Iterator[dict], adapter_path: Path | None, concurrent: int = 1
+    job: dict,
+    root: Path,
+    stages: Iterator[dict],
+    adapter_path: Path | None,
+    concurrent: int = 1,
+    *,
+    publish: bool = True,
+    incremental: bool = False,
 ) -> bool:
-    """Run planned stages, up to `concurrent` at a time, then refresh and publish once.
+    """Run planned stages, up to `concurrent` at a time, then refresh and optionally publish.
 
     `stages` plans lazily on this thread, so each child is durable in job.json before it starts;
     after the first failure nothing new is started and the running children finish.
@@ -2278,8 +2384,16 @@ def _execute_stages(
         done.sort(key=lambda item: job["stages"].index(item[0]))
     failed = [(stage, error) for stage, error in done if error]
     if not failed:
-        _refresh(job, root)
-        _publish(job, root)
+        if incremental:
+            token = _incremental_stages.set([stage for stage, _ in done])
+            try:
+                _refresh(job, root)
+            finally:
+                _incremental_stages.reset(token)
+        else:
+            _refresh(job, root)
+        if publish:
+            _publish(job, root)
         return job["status"] != "halted"
 
     def halt(stage: dict, error: Exception) -> None:
@@ -2647,6 +2761,8 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
             )
         groups = [eligible] if name == "local_text" and eligible else [[n] for n in eligible]
         size, concurrent = _batching(job, name)
+        publish_every = _publish_interval(job)
+        since_publish = 0
         tiler = _tiler(job, root, name, adapter_path)
         plans: dict[int, dict] = {}
         while groups:
@@ -2675,8 +2791,22 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
             if batch:
                 started: list[list[int]] = []
                 planned = _planning(job, root, name, batch, plans, started)
-                if not _execute_stages(job, root, planned, adapter_path, concurrent):
+                do_publish = (
+                    True
+                    if size > 1 or publish_every <= 1
+                    else (since_publish + 1 >= publish_every or not groups)
+                )
+                if not _execute_stages(
+                    job,
+                    root,
+                    planned,
+                    adapter_path,
+                    concurrent,
+                    publish=do_publish,
+                    incremental=True,
+                ):
                     return _publish(job, root)
+                since_publish = 0 if do_publish else since_publish + 1
                 # A failure or mid-stage budget stop that lets the job go on stops new
                 # starts in its batch; any unstarted pages still go to this stage.
                 remaining = [numbers for numbers in batch if numbers not in started]
@@ -2723,6 +2853,14 @@ def _batching(job: dict, stage: str) -> tuple[int, int]:
     ):
         return 1, 1
     return batch["pages"], batch["concurrent"] if stage in CONCURRENT_STAGES else 1
+
+
+def _publish_interval(job: dict) -> int:
+    """How many sequential pages run before republishing the job report."""
+    batch = job["policy"].get("batch")
+    if batch is None:
+        return 1
+    return int(batch["pages"])
 
 
 def _review_next_action(job: dict) -> str:
