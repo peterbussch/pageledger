@@ -1222,9 +1222,8 @@ still its own child run, planned in page order and recorded in `job.json`
 before it starts, so a job interrupted mid-batch resumes as before and its
 attempts, selections and reports are those of a job without `batch`. After the
 first failure in a batch nothing new starts; pages already in flight finish and
-are kept, and the pages not yet started are read afterwards, not dropped. Budgets count the whole batch before it starts. A job with
-`max_tokens` or `max_cost_usd` set ignores `batch`, because those limits are
-checked against usage measured after each page.
+are kept, and the pages not yet started are read afterwards, not dropped. Budgets count the whole batch before it starts. When
+`max_tokens` or `max_cost_usd` is set, pages still run sequentially one at a time (`concurrent: 1`) so those limits are checked after every page, while `batch.pages` still controls how often the job republishes its report between pages (and per-page refresh updates only newly completed stages).
 
 ## Failed remote reads
 
