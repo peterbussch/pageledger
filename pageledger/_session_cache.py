@@ -64,14 +64,20 @@ def _stage_disk_sig(child: Path) -> tuple[Any, ...] | None:
     norm_sig = _dir_sig(child / "normalized")
     if pages_sig is None or raw_sig is None or norm_sig is None:
         return None
+    evidence_dir = child / "evidence"
+    evidence_sig = _dir_sig(evidence_dir) if evidence_dir.exists() else None
     return (
         manifest_sig,
         checkpoint_sig,
         _file_sig(child / "config-snapshot.yml"),
+        _file_sig(child / "align-schema-snapshot.yml"),
         _file_sig(child / "audit.json"),
+        _file_sig(child / "pages.jsonl"),
+        _file_sig(child / "run.log"),
         pages_sig,
         raw_sig,
         norm_sig,
+        evidence_sig,
     )
 
 

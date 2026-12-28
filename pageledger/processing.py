@@ -1540,10 +1540,17 @@ def _refresh_incremental(job: dict, root: Path, done_stages: list[dict]) -> None
     job["usage"] = _recompute_usage(job)
 
 
-def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: bool = True) -> None:
+def _refresh(
+    job: dict,
+    root: Path,
+    *,
+    materialize: bool = True,
+    check_source: bool = True,
+    use_cache: bool = True,
+) -> None:
     """Rebuild the job index from validated durable child evidence before scheduling."""
     inc_stages = _incremental_stages.get()
-    if inc_stages is not None and materialize and check_source:
+    if inc_stages is not None and materialize and check_source and use_cache:
         _incremental_stages.set(None)
         _refresh_incremental(job, root, inc_stages)
         return
@@ -1556,7 +1563,7 @@ def _refresh(job: dict, root: Path, *, materialize: bool = True, check_source: b
         page["review_reasons"] = []
         contested_before[page["page_id"]] = page.pop("contested", None)
         page.pop("edition", None)
-    cache = current_session_cache() if materialize else None
+    cache = current_session_cache() if (materialize and use_cache) else None
     verified_hashes: dict[str, str] = {}
     verified_image_metadata: dict[str, tuple[int, str, tuple[int, int]]] = {}
     if not materialize:
@@ -2744,6 +2751,7 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
             return _publish(job, root)
     if "retry_failed" in job and not _retry_requested(job, root, adapter_path):
         return _publish(job, root)
+    used_incremental = False
     for name in ladder(job["policy"]):
         if job["policy"][name] is None:
             continue
@@ -2796,6 +2804,7 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                     if size > 1 or publish_every <= 1
                     else (since_publish + 1 >= publish_every or not groups)
                 )
+                used_incremental = True
                 if not _execute_stages(
                     job,
                     root,
@@ -2821,8 +2830,16 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                         remaining = [still_pending] + remaining
                 groups = remaining + groups
             if stop:
+                if used_incremental:
+                    _refresh(job, root, use_cache=False)
+                    if job["status"] == "halted":
+                        return _publish(job, root)
                 _stop_for_budget(job, stop)
                 return _publish(job, root)
+    if used_incremental:
+        _refresh(job, root, use_cache=False)
+        if job["status"] == "halted":
+            return _publish(job, root)
     job["status"] = "completed"
     job["next_action"] = _review_next_action(job)
     return _publish(job, root)

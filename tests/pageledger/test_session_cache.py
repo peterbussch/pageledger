@@ -233,8 +233,8 @@ def test_budget_limited_batch_avoids_quadratic_refresh_and_report_rebuilds(
     assert _batching(job, "image") == (1, 1)
     # Across 3 stages with 12 pages published every 4 pages -> far fewer than per-page rebuilds.
     assert counts["report"] <= 10, f"Expected batched publish cadence, got {counts['report']}"
-    # Linear O(N) page assessments (2 initial full refreshes + 3 stages * N pages) instead of O(N^2).
-    assert counts["assessed_pages"] <= total_pages * 5, (
+    # Linear O(N) page assessments (2 initial full refreshes + 3 stages * N pages + 1 final full verification) instead of O(N^2).
+    assert counts["assessed_pages"] <= total_pages * 6, (
         f"Expected O(N) page assessments, got {counts['assessed_pages']}"
     )
     assert verify_job(out_dir)["status"] == "pass"
@@ -380,3 +380,96 @@ def test_budget_limited_batch_scales_linearly_across_page_counts(
     assert counts_16["report"] <= counts_8["report"] * 2, (
         f"Expected <= 2x report rebuild scaling, got {counts_8} -> {counts_16}"
     )
+
+
+def test_session_cache_invalidates_verified_stage_on_evidence_tamper(tmp_path: Path) -> None:
+    child = tmp_path / "attempts" / "image-0001"
+    (child / ".checkpoint" / "pages").mkdir(parents=True)
+    (child / "raw").mkdir()
+    (child / "normalized").mkdir()
+    (child / "evidence").mkdir()
+    (child / "manifest.json").write_text("{}", encoding="utf-8")
+    (child / "checkpoint.json").write_text("{}", encoding="utf-8")
+    img = child / "evidence" / "doc_0001_page_0001.jpg"
+    img.write_bytes(b"original-jpeg")
+
+    with session_cache() as cache:
+        attempts = [
+            {"attempt_id": "image-0001:doc_0001_page_0001", "page_id": "doc_0001_page_0001"}
+        ]
+        cache.put_verified_stage("image-0001", child, "cfg-sha", attempts)
+        assert cache.get_verified_stage("image-0001", child, "cfg-sha") == attempts
+        img.write_bytes(b"tampered-jpeg")
+        st = img.stat()
+        os.utime(img, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert cache.get_verified_stage("image-0001", child, "cfg-sha") is None
+
+
+@pytest.mark.parametrize("pause_on_budget", [False, True])
+def test_incremental_refresh_rejects_earlier_stage_tamper_before_terminal_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pause_on_budget: bool
+) -> None:
+    import yaml
+
+    from pageledger.checkpoint import read_record
+    from pageledger.processing import process
+
+    source = tmp_path / "doc.txt"
+    source.write_text("\f".join(f"Page {i} text" for i in range(1, 5)), encoding="utf-8")
+    out_dir = tmp_path / "job"
+    tampered = {"done": False}
+
+    class _TamperingImageAdapter(_BudgetMeteredImageAdapter):
+        def extract(self, _source, *, page_id, page_number, action, prompt=None):
+            if not tampered["done"] and page_number == 2:
+                # Tamper an earlier completed image stage's retained evidence JPEG mid-run:
+                # incremental refresh only verifies the new stage, and report publishing does
+                # not re-hash earlier evidence images, so only final full verification catches it.
+                first_evidence = next(
+                    (out_dir / "attempts" / "image-0001" / "evidence").glob("*.jpg")
+                )
+                first_evidence.write_bytes(b"TAMPERED EVIDENCE BYTES")
+                tampered["done"] = True
+            return super().extract(
+                _source, page_id=page_id, page_number=page_number, action=action, prompt=prompt
+            )
+
+    def _load(name: str, options=None):
+        if name == "blank_text":
+            return _BudgetBlankTextAdapter()
+        if name == "metered_image":
+            adapter = _TamperingImageAdapter((options or {}).get("evidence_dir"))
+            adapter.tokens_per_page = 25
+            adapter.cost_per_page = 0.01
+            return adapter
+        raise AssertionError(f"Unexpected adapter {name}")
+
+    monkeypatch.setattr("pageledger.runner.load_adapter", _load)
+
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "0.1",
+                "taxonomy": {"page_types": {"prose": {"default_action": "transcribe_text"}}},
+                "processing": {
+                    "local_text": {"adapter": "blank_text"},
+                    "local_ocr": {"adapter": "blank_text"},
+                    "image": {"adapter": "metered_image"},
+                    "batch": {"pages": 4, "concurrent": 2},
+                    "limits": {
+                        "max_image_pages": 4,
+                        "max_attempt_pages": 20,
+                        "max_tokens": 50 if pause_on_budget else 500,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Child run verification failed|evidence|SHA-256"):
+        process(source=source, config_path=cfg, out_dir=out_dir)
+    assert tampered["done"]
+    job = read_record(out_dir / "job.json")
+    assert job["status"] not in {"completed", "paused_budget"}
