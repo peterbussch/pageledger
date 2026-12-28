@@ -154,6 +154,7 @@ reading you expect before lowering it.
 | `timeout_seconds` | 300 | Longest wait for the whole answer, at most 600. A response that is still trickling in at that point fails as `MODEL_TIMEOUT`. |
 | `max_image_side` | 2048 | Longest side of the page image in pixels, from 256 to 4096. |
 | `reasoning_effort` | not sent | `none`, `minimal`, `low`, `medium` or `high`, sent as the request's `reasoning_effort` for models that reason before answering. |
+| `tile_concurrency` | 1 | Number of tiles of a tiled page rendered and sent in parallel, from 1 to 16. Completed tiles are reassembled in plan order; after a page-stopping failure no new tiles start while tiles already in flight finish and are kept. |
 
 A job can have the adapter read a page in tiles
 ([Read dense pages in tiles](processing-spec.md#read-dense-pages-in-tiles)):
@@ -164,7 +165,13 @@ capability `page_tiles`. It renders each planned box with
 in `max_image_side` (never above the page image's own resolution), checks that
 the image has the size asked for, and sends it as its own request with the
 same prompt. The reading is the tiles' texts joined by line breaks, and the
-evidence is one `page_tiles` record of every tile image sent.
+evidence is one `page_tiles` record of every tile image sent. When
+`tile_concurrency` is above 1, tiles already in flight when a page-stopping
+failure occurs finish, are **paid for**, and are retained in the partial result.
+If a worker hits HTTP 429, its retry window is shared across in-flight tile
+workers on the same adapter so siblings wait out the backoff instead of piling
+on; setting `tile_concurrency` above 4 against a remote endpoint emits a
+`UserWarning` recommending `2–4` for rate-limited APIs.
 
 ## What it records
 
