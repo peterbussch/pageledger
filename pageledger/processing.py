@@ -1549,8 +1549,23 @@ def _refresh(
     use_cache: bool = True,
 ) -> None:
     """Rebuild the job index from validated durable child evidence before scheduling."""
+    if not use_cache:
+        with without_session_cache():
+            _refresh(
+                job,
+                root,
+                materialize=materialize,
+                check_source=check_source,
+                use_cache=True,
+            )
+        return
     inc_stages = _incremental_stages.get()
-    if inc_stages is not None and materialize and check_source and use_cache:
+    if (
+        inc_stages is not None
+        and materialize
+        and check_source
+        and current_session_cache() is not None
+    ):
         _incremental_stages.set(None)
         _refresh_incremental(job, root, inc_stages)
         return
@@ -1563,7 +1578,7 @@ def _refresh(
         page["review_reasons"] = []
         contested_before[page["page_id"]] = page.pop("contested", None)
         page.pop("edition", None)
-    cache = current_session_cache() if (materialize and use_cache) else None
+    cache = current_session_cache() if materialize else None
     verified_hashes: dict[str, str] = {}
     verified_image_metadata: dict[str, tuple[int, str, tuple[int, int]]] = {}
     if not materialize:
@@ -2735,6 +2750,13 @@ def _owed_retries(job: dict, root: Path) -> list[dict]:
     ]
 
 
+def _verify_before_resting_exit(job: dict, root: Path) -> bool:
+    """Run full uncached evidence verification before publishing any resting/terminal status."""
+    if job["stages"]:
+        _refresh(job, root, use_cache=False)
+    return job["status"] != "halted"
+
+
 def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
     _refuse_changed_package(job)
     for stage in job["stages"]:
@@ -2742,16 +2764,18 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
             if not _execute(job, root, stage, adapter_path):
                 if "retry_failed" in job:
                     _retry_stopped(job)
+                _verify_before_resting_exit(job, root)
                 return _publish(job, root)
     _refresh(job, root)
     owed = _owed_retries(job, root)
     if owed:
         concurrent = _batching(job, owed[0]["stage"])[1]
         if not _retry(job, root, owed, adapter_path, concurrent):
+            _verify_before_resting_exit(job, root)
             return _publish(job, root)
     if "retry_failed" in job and not _retry_requested(job, root, adapter_path):
+        _verify_before_resting_exit(job, root)
         return _publish(job, root)
-    used_incremental = False
     for name in ladder(job["policy"]):
         if job["policy"][name] is None:
             continue
@@ -2804,7 +2828,6 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                     if size > 1 or publish_every <= 1
                     else (since_publish + 1 >= publish_every or not groups)
                 )
-                used_incremental = True
                 if not _execute_stages(
                     job,
                     root,
@@ -2814,6 +2837,7 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                     publish=do_publish,
                     incremental=True,
                 ):
+                    _verify_before_resting_exit(job, root)
                     return _publish(job, root)
                 since_publish = 0 if do_publish else since_publish + 1
                 # A failure or mid-stage budget stop that lets the job go on stops new
@@ -2830,16 +2854,12 @@ def _continue(job: dict, root: Path, adapter_path: Path | None) -> dict:
                         remaining = [still_pending] + remaining
                 groups = remaining + groups
             if stop:
-                if used_incremental:
-                    _refresh(job, root, use_cache=False)
-                    if job["status"] == "halted":
-                        return _publish(job, root)
+                if not _verify_before_resting_exit(job, root):
+                    return _publish(job, root)
                 _stop_for_budget(job, stop)
                 return _publish(job, root)
-    if used_incremental:
-        _refresh(job, root, use_cache=False)
-        if job["status"] == "halted":
-            return _publish(job, root)
+    if not _verify_before_resting_exit(job, root):
+        return _publish(job, root)
     job["status"] = "completed"
     job["next_action"] = _review_next_action(job)
     return _publish(job, root)
@@ -3047,15 +3067,18 @@ def _resume(job: dict, root: Path, adapter_path: Path | None) -> dict:
             standing = {key: job[key] for key in sorted(RETRY_STANDING_KEYS)}
             concurrent = _batching(job, auth[0]["stage"])[1]
             if not _retry(job, root, auth, adapter_path, concurrent):
+                _verify_before_resting_exit(job, root)
                 return _publish(job, root)
             if _stops(job, root):
                 # Another stage still stops the job: its halt is not this retry's to clear.
                 _restore_standing(job, standing)
+                _verify_before_resting_exit(job, root)
                 return _publish(job, root)
             return _continue(job, root, adapter_path)
         if stopped and _retry_local(job, root, stopped[-1], adapter_path):
             return _continue(job, root, adapter_path)
     if job["status"] != "processing":
+        _verify_before_resting_exit(job, root)
         return _publish(job, root)
     return _continue(job, root, adapter_path)
 

@@ -473,3 +473,128 @@ def test_incremental_refresh_rejects_earlier_stage_tamper_before_terminal_status
     assert tampered["done"]
     job = read_record(out_dir / "job.json")
     assert job["status"] not in {"completed", "paused_budget"}
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "provenance.jsonl",
+        "quality.jsonl",
+        "run.log",
+        "cost.json",
+        "route-map.yml",
+        "audit.md",
+        "rerun-manifest.yml",
+        "evidence/tiles/doc_0001_page_0001_t01.jpg",
+    ],
+)
+def test_session_cache_invalidates_on_all_manifest_files_and_nested_evidence(
+    tmp_path: Path, rel_path: str
+) -> None:
+    child = tmp_path / "attempts" / "image-0001"
+    (child / ".checkpoint" / "pages").mkdir(parents=True)
+    (child / "raw").mkdir()
+    (child / "normalized").mkdir()
+    (child / "manifest.json").write_text("{}", encoding="utf-8")
+    (child / "checkpoint.json").write_text("{}", encoding="utf-8")
+    target = child / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"original-bytes")
+
+    with session_cache() as cache:
+        attempts = [
+            {"attempt_id": "image-0001:doc_0001_page_0001", "page_id": "doc_0001_page_0001"}
+        ]
+        cache.put_verified_stage("image-0001", child, "cfg-sha", attempts)
+        assert cache.get_verified_stage("image-0001", child, "cfg-sha") == attempts
+        target.write_bytes(b"tampered-bytes")
+        st = target.stat()
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        assert cache.get_verified_stage("image-0001", child, "cfg-sha") is None
+
+
+def test_retry_budget_pause_catches_earlier_stage_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    from pageledger.adapters import AdapterFailure
+    from pageledger.checkpoint import read_record
+    from pageledger.processing import process
+
+    source = tmp_path / "doc.txt"
+    source.write_text("\f".join(f"Page {i} text" for i in range(1, 3)), encoding="utf-8")
+    out_dir = tmp_path / "job"
+    tampered = {"done": False}
+
+    class _FailAndTamperImageAdapter(_BudgetMeteredImageAdapter):
+        def extract(self, _source, *, page_id, page_number, action, prompt=None):
+            if page_number == 2 and not tampered["done"]:
+                # Tamper stage 1's evidence JPEG right before a transient failure triggers
+                # _retry -> _stop_for_budget(max_image_pages).
+                first_evidence = next(
+                    (out_dir / "attempts" / "image-0001" / "evidence").glob("*.jpg")
+                )
+                first_evidence.write_bytes(b"TAMPERED BEFORE RETRY BUDGET PAUSE")
+                tampered["done"] = True
+                raise AdapterFailure("MODEL_TIMEOUT")
+            return super().extract(
+                _source, page_id=page_id, page_number=page_number, action=action, prompt=prompt
+            )
+
+    def _load(name: str, options=None):
+        if name == "blank_text":
+            return _BudgetBlankTextAdapter()
+        if name == "metered_image":
+            adapter = _FailAndTamperImageAdapter((options or {}).get("evidence_dir"))
+            adapter.tokens_per_page = 10
+            adapter.cost_per_page = 0.01
+            return adapter
+        raise AssertionError(f"Unexpected adapter {name}")
+
+    monkeypatch.setattr("pageledger.runner.load_adapter", _load)
+
+    cfg = tmp_path / "config.yml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "0.1",
+                "taxonomy": {"page_types": {"prose": {"default_action": "transcribe_text"}}},
+                "processing": {
+                    "local_text": {"adapter": "blank_text"},
+                    "local_ocr": {"adapter": "blank_text"},
+                    "image": {"adapter": "metered_image"},
+                    "batch": {"pages": 4, "concurrent": 2},
+                    "limits": {
+                        "max_image_pages": 2,
+                        "max_attempt_pages": 20,
+                        "max_tokens": 500,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Child run verification failed|evidence|SHA-256"):
+        process(source=source, config_path=cfg, out_dir=out_dir)
+    assert tampered["done"]
+    job = read_record(out_dir / "job.json")
+    assert job["status"] not in {"completed", "paused_budget"}
+
+
+def test_resting_exit_preserves_halted_status_when_uncached_refresh_halts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pageledger import processing
+
+    job: dict = {"status": "processing", "stages": [{"stage_id": "s1"}]}
+
+    def _fake_refresh(j: dict, _root: Path, *, use_cache: bool = True, **_kw) -> None:
+        assert use_cache is False
+        j["status"] = "halted"
+        j["halt_reason"] = "image_evidence_missing"
+
+    monkeypatch.setattr(processing, "_refresh", _fake_refresh)
+    assert processing._verify_before_resting_exit(job, tmp_path) is False
+    assert job["status"] == "halted"

@@ -17,10 +17,19 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypeVar
 
+from .artifacts import ARTIFACT_PATHS
+
 T = TypeVar("T")
 
 _FileSig = tuple[int, int, int, int]
 _DirSig = tuple[tuple[str, int, int, int, int], ...]
+_TreeSig = tuple[tuple[str, int, int, int, int], ...]
+
+_STAGE_MANIFEST_FILES: tuple[str, ...] = (
+    *(rel for rel in ARTIFACT_PATHS.values() if not rel.endswith("/")),
+    "align-schema-snapshot.yml",
+    "replay.json",
+)
 
 
 def _file_sig(path: Path) -> _FileSig | None:
@@ -53,6 +62,41 @@ def _dir_sig(path: Path) -> _DirSig | None:
         return None
 
 
+def _tree_sig(root: Path) -> _TreeSig | None:
+    """Recursive non-symlink stat signature; returns None if any symlink or I/O error is seen."""
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return None
+        entries: list[tuple[str, int, int, int, int]] = []
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as it:
+                for entry in it:
+                    if entry.is_symlink():
+                        return None
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        entries.append(
+                            (
+                                path.relative_to(root).as_posix(),
+                                st.st_dev,
+                                st.st_ino,
+                                st.st_size,
+                                st.st_mtime_ns,
+                            )
+                        )
+                    else:
+                        return None
+        entries.sort()
+        return tuple(entries)
+    except OSError:
+        return None
+
+
 def _stage_disk_sig(child: Path) -> tuple[Any, ...] | None:
     """Stat signature of a completed child run's durable verification inputs."""
     manifest_sig = _file_sig(child / "manifest.json")
@@ -65,15 +109,17 @@ def _stage_disk_sig(child: Path) -> tuple[Any, ...] | None:
     if pages_sig is None or raw_sig is None or norm_sig is None:
         return None
     evidence_dir = child / "evidence"
-    evidence_sig = _dir_sig(evidence_dir) if evidence_dir.exists() else None
+    if evidence_dir.exists() or evidence_dir.is_symlink():
+        evidence_sig = _tree_sig(evidence_dir)
+        if evidence_sig is None:
+            return None
+    else:
+        evidence_sig = None
+    file_sigs = tuple(_file_sig(child / rel) for rel in _STAGE_MANIFEST_FILES)
     return (
         manifest_sig,
         checkpoint_sig,
-        _file_sig(child / "config-snapshot.yml"),
-        _file_sig(child / "align-schema-snapshot.yml"),
-        _file_sig(child / "audit.json"),
-        _file_sig(child / "pages.jsonl"),
-        _file_sig(child / "run.log"),
+        file_sigs,
         pages_sig,
         raw_sig,
         norm_sig,
