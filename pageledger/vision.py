@@ -112,6 +112,8 @@ class _TileOutcome:
     content: str | None = None
     render_error: AdapterFailure | PageLedgerDiagnostic | None = None
     stop_error: AdapterFailure | None = None
+    unexpected_error: Exception | None = None
+    failed_seq: int | None = None
 
 
 def _image_record(
@@ -307,6 +309,7 @@ class VisionAdapter:
         self.tile_concurrency = tile_concurrency
         self._rate_limit_lock = threading.Lock()
         self._rate_limit_until = 0.0
+        self._failure_seq = 0
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.env_key = env_key
@@ -382,6 +385,11 @@ class VisionAdapter:
             raise AdapterFailure(code, partial_result=result)
         return result
 
+    def _next_failure_seq(self) -> int:
+        with self._rate_limit_lock:
+            self._failure_seq += 1
+            return self._failure_seq
+
     def _extract_one_tile(
         self,
         index: int,
@@ -394,56 +402,73 @@ class VisionAdapter:
     ) -> _TileOutcome:
         assert self.tiles is not None and self.evidence_dir is not None
         artifact = self.evidence_dir / f"{page_id}-{tile['tile_id']}.jpg"
+        dpi: float | None = None
+        record: dict[str, Any] | None = None
         try:
-            if artifact.exists() or artifact.is_symlink():
-                raise AdapterFailure("IMAGE_EVIDENCE_INVALID")
-            jpeg, dpi, arguments, crop = self._render_tile(source, page_number, tile)
-        except (AdapterFailure, PageLedgerDiagnostic) as failure:
-            return _TileOutcome(index=index, render_error=failure)
-        atomic_bytes(artifact, jpeg)
-        record: dict[str, Any] = {
-            "tile_id": tile["tile_id"],
-            "outcome": "failed",
-            "failure_code": None,
-            **_image_record(
-                f"evidence/{artifact.name}",
-                jpeg,
-                crop,
-                arguments,
-                renderer_version=renderer_version,
-            ),
-            "model": None,
-            "provider": None,
-            "text_offset": None,
-            "text_length": None,
-            "text_sha256": None,
-        }
-        try:
-            response = self._post(self._request_body(prompt, jpeg))
-        except AdapterFailure as failure:
-            record["failure_code"] = failure.code
+            try:
+                if artifact.exists() or artifact.is_symlink():
+                    raise AdapterFailure("IMAGE_EVIDENCE_INVALID")
+                jpeg, dpi, arguments, crop = self._render_tile(source, page_number, tile)
+            except (AdapterFailure, PageLedgerDiagnostic) as failure:
+                return _TileOutcome(
+                    index=index,
+                    render_error=failure,
+                    failed_seq=self._next_failure_seq(),
+                )
+            atomic_bytes(artifact, jpeg)
+            record = {
+                "tile_id": tile["tile_id"],
+                "outcome": "failed",
+                "failure_code": None,
+                **_image_record(
+                    f"evidence/{artifact.name}",
+                    jpeg,
+                    crop,
+                    arguments,
+                    renderer_version=renderer_version,
+                ),
+                "model": None,
+                "provider": None,
+                "text_offset": None,
+                "text_length": None,
+                "text_sha256": None,
+            }
+            try:
+                response = self._post(self._request_body(prompt, jpeg))
+            except AdapterFailure as failure:
+                record["failure_code"] = failure.code
+                is_stopping = failure.code in _STOPS_A_PAGE
+                return _TileOutcome(
+                    index=index,
+                    dpi=dpi,
+                    record=record,
+                    usage=None,
+                    stop_error=failure if is_stopping else None,
+                    failed_seq=self._next_failure_seq() if is_stopping else None,
+                )
+            usage = response.get("usage")
+            record["model"] = _text(response.get("model"))
+            record["provider"] = _text(response.get("provider"))
+            content, failure_code = _reading(response)
+            # A tile where the layout found nothing may be blank; without a layout it is unknown.
+            if (
+                failure_code == "MODEL_EMPTY_RESPONSE"
+                and self.tiles["layout"] is not None
+                and not tile["layout_items"]
+            ):
+                failure_code = None
+            if failure_code is not None:
+                record["failure_code"] = failure_code
+                return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage)
+            return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage, content=content)
+        except Exception as exc:
             return _TileOutcome(
                 index=index,
                 dpi=dpi,
                 record=record,
-                usage=None,
-                stop_error=failure if failure.code in _STOPS_A_PAGE else None,
+                unexpected_error=exc,
+                failed_seq=self._next_failure_seq(),
             )
-        usage = response.get("usage")
-        record["model"] = _text(response.get("model"))
-        record["provider"] = _text(response.get("provider"))
-        content, failure_code = _reading(response)
-        # A tile where the layout found nothing may be blank; without a layout it is unknown.
-        if (
-            failure_code == "MODEL_EMPTY_RESPONSE"
-            and self.tiles["layout"] is not None
-            and not tile["layout_items"]
-        ):
-            failure_code = None
-        if failure_code is not None:
-            record["failure_code"] = failure_code
-            return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage)
-        return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage, content=content)
 
     def _extract_tiles(
         self, source: Path, page_id: str, page_number: int, prompt: str, started: float
@@ -508,7 +533,11 @@ class VisionAdapter:
                     index, tile, source, page_id, page_number, prompt, renderer_version
                 )
                 outcomes.append(outcome)
-                if outcome.render_error is not None or outcome.stop_error is not None:
+                if (
+                    outcome.render_error is not None
+                    or outcome.stop_error is not None
+                    or outcome.unexpected_error is not None
+                ):
                     break
         else:
             workers = min(self.tile_concurrency, len(tiles_list))
@@ -532,10 +561,21 @@ class VisionAdapter:
                 while in_flight:
                     finished, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
                     for future in finished:
-                        in_flight.pop(future)
-                        outcome = future.result()
+                        tile_idx = in_flight.pop(future)
+                        try:
+                            outcome = future.result()
+                        except Exception as exc:
+                            outcome = _TileOutcome(
+                                index=tile_idx,
+                                unexpected_error=exc,
+                                failed_seq=self._next_failure_seq(),
+                            )
                         outcomes.append(outcome)
-                        if outcome.render_error is not None or outcome.stop_error is not None:
+                        if (
+                            outcome.render_error is not None
+                            or outcome.stop_error is not None
+                            or outcome.unexpected_error is not None
+                        ):
                             stop_submitting = True
                     while (
                         not stop_submitting
@@ -575,10 +615,24 @@ class VisionAdapter:
         stopping = [
             item
             for item in outcomes
-            if item.render_error is not None or item.stop_error is not None
+            if item.render_error is not None
+            or item.stop_error is not None
+            or item.unexpected_error is not None
         ]
         if stopping:
-            first = stopping[0]
+            first = min(
+                stopping,
+                key=lambda item: (
+                    item.failed_seq if item.failed_seq is not None else float("inf"),
+                    item.index,
+                ),
+            )
+            if first.unexpected_error is not None:
+                if not evidence["tiles"]:
+                    raise first.unexpected_error
+                raise AdapterFailure(
+                    "IMAGE_EVIDENCE_INVALID", partial_result=result()
+                ) from first.unexpected_error
             if first.render_error is not None:
                 if not evidence["tiles"]:
                     raise first.render_error
@@ -747,11 +801,13 @@ class VisionAdapter:
             if until <= slept_until:
                 return slept_until
             now = time.monotonic()
+            if now >= deadline:
+                raise AdapterFailure("MODEL_TIMEOUT")
             remaining = until - now
             if remaining <= 0:
                 return until
             if now + remaining >= deadline:
-                raise AdapterFailure("MODEL_TIMEOUT")
+                raise AdapterFailure("MODEL_RATE_LIMIT", http_status=429)
             time.sleep(remaining)
             slept_until = until
 
@@ -804,10 +860,10 @@ class VisionAdapter:
                     if not math.isfinite(delay):
                         delay = float(2**attempt)
                     delay = max(0.0, delay)
+                if status == 429 and self.tile_concurrency > 1:
+                    self._record_rate_limit_backoff(min(delay, self.timeout_seconds))
                 if status == 429 and attempt < 2 and delay < min(60, deadline - time.monotonic()):
-                    if self.tile_concurrency > 1:
-                        self._record_rate_limit_backoff(delay)
-                    else:
+                    if self.tile_concurrency <= 1:
                         time.sleep(delay)
                     continue
                 if status in {401, 403}:

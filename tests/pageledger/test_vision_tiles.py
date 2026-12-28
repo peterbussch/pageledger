@@ -807,9 +807,15 @@ def test_parallel_tile_429_shares_backoff_window_across_workers(monkeypatch):
     lock = threading.Lock()
     first_429_at: list[float] = []
     w2_open_at: list[float] = []
-    saw_429 = threading.Event()
+    backoff_recorded = threading.Event()
     calls = {"n": 0}
     errors: list[BaseException] = []
+    orig_record = adapter._record_rate_limit_backoff
+
+    def tracked_record(delay: float) -> float:
+        until = orig_record(delay)
+        backoff_recorded.set()
+        return until
 
     class _FakeResponse:
         def __init__(self, payload: dict) -> None:
@@ -839,7 +845,6 @@ def test_parallel_tile_429_shares_backoff_window_across_workers(monkeypatch):
                 calls["n"] += 1
                 if tag == "w1" and not first_429_at:
                     first_429_at.append(now)
-                    saw_429.set()
                     hdrs = email.message.Message()
                     hdrs["Retry-After"] = "0.12"
                     raise urllib.error.HTTPError(
@@ -849,13 +854,13 @@ def test_parallel_tile_429_shares_backoff_window_across_workers(monkeypatch):
                     w2_open_at.append(now)
             return _FakeResponse(reply(f"ok-{tag}"))
 
+    monkeypatch.setattr(adapter, "_record_rate_limit_backoff", tracked_record)
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
 
     def _run(tag: str) -> None:
         try:
             if tag == "w2":
-                assert saw_429.wait(timeout=5)
-                time.sleep(0.01)
+                assert backoff_recorded.wait(timeout=5)
             body = json.dumps({"messages": [{"role": "user", "content": tag}]}).encode("utf-8")
             res = adapter._post(body)
             assert res["choices"][0]["message"]["content"] == f"ok-{tag}"
@@ -966,3 +971,171 @@ def test_parallel_tile_429_wait_rechecks_extended_shared_window(monkeypatch):
     until = adapter._wait_for_rate_limit(deadline=200.0, slept_until=0.0)
     assert slept == [1.0, 2.0]
     assert until == 103.0
+
+
+def test_parallel_tile_unexpected_worker_exception_preserves_paid_partial_result(
+    tiled, monkeypatch
+):
+    import threading
+
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+    t01_in_post = threading.Event()
+    t02_observed = threading.Event()
+    orig_wait = vision.wait
+    orig_atomic = vision.atomic_bytes
+
+    def tracked_wait(fs, *args, **kwargs):
+        done, not_done = orig_wait(fs, *args, **kwargs)
+        if any(f.result().unexpected_error is not None for f in done):
+            t02_observed.set()
+        return done, not_done
+
+    def failing_atomic(path: Path, data: bytes) -> None:
+        if path.name.endswith("-t02.jpg"):
+            assert t01_in_post.wait(timeout=5)
+            raise OSError("No space left on device")
+        orig_atomic(path, data)
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        if idx == 0:
+            t01_in_post.set()
+            assert t02_observed.wait(timeout=5)
+        return reply(f"paid {idx}")
+
+    monkeypatch.setattr(vision, "wait", tracked_wait)
+    monkeypatch.setattr(vision, "atomic_bytes", failing_atomic)
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(adapter, "_post", post)
+
+    with pytest.raises(AdapterFailure) as caught:
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+    assert caught.value.code == "IMAGE_EVIDENCE_INVALID"
+    assert isinstance(caught.value.__cause__, OSError)
+    partial = caught.value.partial_result
+    assert partial is not None
+    assert partial.content == "paid 0"
+    assert [t["tile_id"] for t in partial.input_evidence["tiles"]] == ["t01"]
+    validate_input_evidence(partial.input_evidence, root=run, page_number=1)
+    validate_tile_text(partial.input_evidence, partial.content)
+
+
+def test_parallel_tile_429_records_backoff_on_long_retry_after_and_final_attempt(monkeypatch):
+    import email.message
+    import io
+    import urllib.error
+    import urllib.request
+
+    # 1. Long non-retryable Retry-After: 120 still records shared backoff and gates sibling/next call
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+        timeout_seconds=60.0,
+    )
+    now = 1000.0
+    monkeypatch.setattr(vision.time, "monotonic", lambda: now)
+    monkeypatch.setattr(vision.time, "sleep", lambda _s: None)
+    opens = {"n": 0}
+
+    class _Long429Opener:
+        def open(self, request, timeout=None):
+            opens["n"] += 1
+            hdrs = email.message.Message()
+            hdrs["Retry-After"] = "120"
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"")
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _Long429Opener())
+    body = json.dumps({"messages": [{"role": "user", "content": "w1"}]}).encode("utf-8")
+    with pytest.raises(AdapterFailure) as first_err:
+        adapter._post(body)
+    assert first_err.value.code == "MODEL_RATE_LIMIT"
+    assert first_err.value.http_status == 429
+    assert adapter._rate_limit_until == 1060.0  # capped at timeout_seconds=60.0
+
+    # Sibling / next page call sees the shared window (>= deadline) and fails fast without firing!
+    opens_before = opens["n"]
+    with pytest.raises(AdapterFailure) as gated_err:
+        adapter._post(body)
+    assert gated_err.value.code == "MODEL_RATE_LIMIT"
+    assert gated_err.value.http_status == 429
+    assert opens["n"] == opens_before
+
+    # 2. Final-attempt (attempt == 2) 429 also records shared backoff
+    adapter2 = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+        timeout_seconds=60.0,
+    )
+    now2 = 2000.0
+
+    def _adv_sleep(sec: float) -> None:
+        nonlocal now2
+        now2 += sec
+
+    monkeypatch.setattr(vision.time, "monotonic", lambda: now2)
+    monkeypatch.setattr(vision.time, "sleep", _adv_sleep)
+    attempts = {"n": 0}
+
+    class _Three429Opener:
+        def open(self, request, timeout=None):
+            attempts["n"] += 1
+            hdrs = email.message.Message()
+            hdrs["Retry-After"] = "5" if attempts["n"] == 3 else "1"
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"")
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _Three429Opener())
+    with pytest.raises(AdapterFailure) as final_err:
+        adapter2._post(body)
+    assert final_err.value.code == "MODEL_RATE_LIMIT"
+    assert attempts["n"] == 3
+    assert adapter2._rate_limit_until == now2 + 5.0
+
+
+def test_parallel_tile_earliest_stopping_failure_wins_over_lower_plan_index(tiled, monkeypatch):
+    import threading
+
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+    t1_failed = threading.Event()
+    orig_next_seq = adapter._next_failure_seq
+
+    def tracked_next_seq() -> int:
+        seq = orig_next_seq()
+        if seq == 1:
+            t1_failed.set()
+        return seq
+
+    def on_tile(idx: int, _tile: dict) -> None:
+        if idx == 0:
+            # Wait until tile 1 has already failed with MODEL_AUTH, then fail tile 0 render.
+            assert t1_failed.wait(timeout=5)
+            raise AdapterFailure("IMAGE_RENDER_ERROR")
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        if idx == 1:
+            raise AdapterFailure("MODEL_AUTH", http_status=401)
+        return reply(f"text {idx}")
+
+    monkeypatch.setattr(adapter, "_next_failure_seq", tracked_next_seq)
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan, on_tile=on_tile))
+    monkeypatch.setattr(adapter, "_post", post)
+
+    with pytest.raises(AdapterFailure) as caught:
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+    # Tile 1 failed first with MODEL_AUTH; it must NOT be masked by tile 0's later render error.
+    assert caught.value.code == "MODEL_AUTH"
+    assert caught.value.http_status == 401
