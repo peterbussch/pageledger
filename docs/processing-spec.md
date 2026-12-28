@@ -170,12 +170,17 @@ a new sheet or view after.
 Each expansion appends `selection_history` to `job.json` and `document.json`.
 Its entry records the added page numbers, prior selected count, prior stage
 count, a digest of prior stage plans and disk-verified attempts, the previous
-history digest, and the SHA-256 of the earlier `document.json`. On every refresh
-and `verify`, PageLedger rebuilds that anchor from retained child runs and raw
-files. This catches a removed, reordered or rewritten earlier attempt. The
-history is not a signature: someone who rewrites the whole folder consistently
-can still make it verify. The earlier document hash lets a person compare a
-saved copy from outside the job.
+history digest, and the SHA-256 of the earlier `document.json`. On every full
+refresh (including startup, errors, and the uncached verification run before any
+resting exit — `completed`, `paused_budget`, or `halted`) and on `verify`,
+PageLedger rebuilds that anchor from retained child runs and raw files without
+rewriting derived artifacts. During mid-job incremental refreshes under
+`max_tokens` or `max_cost_usd` budgets, only newly completed stages are updated
+per page, and the full anchor plus all earlier-stage evidence are re-verified
+from disk before the job publishes a resting status. This catches a removed,
+reordered or rewritten earlier attempt. The history is not a signature: someone
+who rewrites the whole folder consistently can still make it verify. The earlier
+document hash lets a person compare a saved copy from outside the job.
 
 `--adapter-path DIR` on `process` or `resume` loads custom adapters. Use
 `process --review FILE` to supply source-bound human decisions before extraction,
@@ -1223,7 +1228,7 @@ before it starts, so a job interrupted mid-batch resumes as before and its
 attempts, selections and reports are those of a job without `batch`. After the
 first failure in a batch nothing new starts; pages already in flight finish and
 are kept, and the pages not yet started are read afterwards, not dropped. Budgets count the whole batch before it starts. When
-`max_tokens` or `max_cost_usd` is set, pages still run sequentially one at a time (`concurrent: 1`) so those limits are checked after every page, while `batch.pages` still controls how often the job republishes its report between pages (and per-page refresh updates only newly completed stages).
+`max_tokens` or `max_cost_usd` is set, pages still run sequentially one at a time (`concurrent: 1`) so those limits are checked after every page, while `batch.pages` still controls how often the job republishes its report between pages (per-page incremental refresh updates only newly completed stages, followed by a full uncached verification of the source, all retained stages, derived artifacts, and `selection_history` anchors directly from disk before publishing any resting `completed`, `paused_budget`, or `halted` status).
 
 ## Failed remote reads
 

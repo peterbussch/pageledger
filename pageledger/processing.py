@@ -1555,6 +1555,9 @@ def _refresh(
     use_cache: bool = True,
 ) -> None:
     """Rebuild the job index from validated durable child evidence before scheduling."""
+    inc_stages = _incremental_stages.get()
+    if inc_stages is not None:
+        _incremental_stages.set(None)
     if not use_cache:
         with without_artifact_cache():
             _refresh(
@@ -1565,7 +1568,6 @@ def _refresh(
                 use_cache=True,
             )
         return
-    inc_stages = _incremental_stages.get()
     if (
         inc_stages is not None
         and materialize
@@ -1573,7 +1575,6 @@ def _refresh(
         and current_session_cache() is not None
         and not artifact_cache_bypassed()
     ):
-        _incremental_stages.set(None)
         _refresh_incremental(job, root, inc_stages)
         return
     if materialize and check_source:
@@ -2421,7 +2422,7 @@ def _execute_stages(
                 _incremental_stages.reset(token)
         else:
             _refresh(job, root)
-        if publish:
+        if publish and job["status"] != "halted":
             _publish(job, root)
         return job["status"] != "halted"
 
@@ -2452,9 +2453,8 @@ def _execute_stages(
             "was read or sent for its pages. Put that right, then run: "
             "pageledger resume JOB_DIR"
         )
-        # Stages that finished before it are recorded, so the report shows them.
+        # Stages that finished before it are recorded; caller verifies uncached before publishing.
         _refresh(job, root)
-        _publish(job, root)
         return False
     _refresh(job, root)
     actions = [
@@ -2758,9 +2758,16 @@ def _owed_retries(job: dict, root: Path) -> list[dict]:
 
 
 def _verify_before_resting_exit(job: dict, root: Path) -> bool:
-    """Run full uncached evidence verification before publishing any resting/terminal status."""
+    """Run full uncached evidence verification before publishing any resting/terminal status.
+
+    Verifies the source and every retained stage directly from disk with ``materialize=False``
+    so tampered or deleted derived artifacts (partials, contested spans, editions) are refused
+    rather than silently rewritten.
+    """
     if job["stages"]:
-        _refresh(job, root, use_cache=False)
+        with without_artifact_cache():
+            _check_source(job)
+            _refresh(job, root, materialize=False, check_source=False, use_cache=False)
     return job["status"] != "halted"
 
 

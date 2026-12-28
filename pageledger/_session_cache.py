@@ -17,19 +17,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .artifacts import ARTIFACT_PATHS
-
 T = TypeVar("T")
 
 _FileSig = tuple[int, int, int, int]
 _DirSig = tuple[tuple[str, int, int, int, int], ...]
-_TreeSig = tuple[tuple[str, int, int, int, int], ...]
-
-_STAGE_MANIFEST_FILES: tuple[str, ...] = (
-    *(rel for rel in ARTIFACT_PATHS.values() if not rel.endswith("/")),
-    "align-schema-snapshot.yml",
-    "replay.json",
-)
+_TreeSig = tuple[tuple[str, str, int, int, int, int], ...]
 
 
 def _file_sig(path: Path) -> _FileSig | None:
@@ -63,11 +55,14 @@ def _dir_sig(path: Path) -> _DirSig | None:
 
 
 def _tree_sig(root: Path) -> _TreeSig | None:
-    """Recursive non-symlink stat signature; returns None if any symlink or I/O error is seen."""
+    """Recursive non-symlink stat signature covering both files and subdirectories.
+
+    Returns None if root or any descendant is a symlink, special file, or unreadable.
+    """
     try:
         if root.is_symlink() or not root.is_dir():
             return None
-        entries: list[tuple[str, int, int, int, int]] = []
+        entries: list[tuple[str, str, int, int, int, int]] = []
         pending = [root]
         while pending:
             directory = pending.pop()
@@ -76,19 +71,14 @@ def _tree_sig(root: Path) -> _TreeSig | None:
                     if entry.is_symlink():
                         return None
                     path = Path(entry.path)
+                    rel = path.relative_to(root).as_posix()
                     if entry.is_dir(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        entries.append(("D", rel, st.st_dev, st.st_ino, 0, 0))
                         pending.append(path)
                     elif entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
-                        entries.append(
-                            (
-                                path.relative_to(root).as_posix(),
-                                st.st_dev,
-                                st.st_ino,
-                                st.st_size,
-                                st.st_mtime_ns,
-                            )
-                        )
+                        entries.append(("F", rel, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
                     else:
                         return None
         entries.sort()
@@ -97,34 +87,22 @@ def _tree_sig(root: Path) -> _TreeSig | None:
         return None
 
 
-def _stage_disk_sig(child: Path) -> tuple[Any, ...] | None:
-    """Stat signature of a completed child run's durable verification inputs."""
-    manifest_sig = _file_sig(child / "manifest.json")
-    checkpoint_sig = _file_sig(child / "checkpoint.json")
-    if manifest_sig is None or checkpoint_sig is None:
+def _stage_disk_sig(child: Path) -> _TreeSig | None:
+    """Stat signature of a completed child run's durable verification inputs.
+
+    Walks the entire child directory tree without following symlinks so stray root
+    or ``.checkpoint/`` files, empty evidence subdirectories, nested files under
+    ``raw/`` or ``normalized/``, and any manifest-bound file changes all miss cache.
+    """
+    if (
+        not (child / "manifest.json").is_file()
+        or not (child / "checkpoint.json").is_file()
+        or not (child / ".checkpoint" / "pages").is_dir()
+        or not (child / "raw").is_dir()
+        or not (child / "normalized").is_dir()
+    ):
         return None
-    pages_sig = _dir_sig(child / ".checkpoint" / "pages")
-    raw_sig = _dir_sig(child / "raw")
-    norm_sig = _dir_sig(child / "normalized")
-    if pages_sig is None or raw_sig is None or norm_sig is None:
-        return None
-    evidence_dir = child / "evidence"
-    if evidence_dir.exists() or evidence_dir.is_symlink():
-        evidence_sig = _tree_sig(evidence_dir)
-        if evidence_sig is None:
-            return None
-    else:
-        evidence_sig = None
-    file_sigs = tuple(_file_sig(child / rel) for rel in _STAGE_MANIFEST_FILES)
-    return (
-        manifest_sig,
-        checkpoint_sig,
-        file_sigs,
-        pages_sig,
-        raw_sig,
-        norm_sig,
-        evidence_sig,
-    )
+    return _tree_sig(child)
 
 
 def _adapter_key(adapter: Any) -> tuple[Any, ...] | None:
@@ -181,6 +159,8 @@ class SessionCache:
 
     def pdf_reader(self, path: Path, opener: Callable[[Any], Any]) -> Any | None:
         """Return an open, stat-verified PDF reader for the duration of this session."""
+        if _BYPASS_ARTIFACTS.get():
+            return None
         resolved = str(path.resolve())
         sig = _file_sig(path)
         if sig is None:
@@ -202,8 +182,8 @@ class SessionCache:
     def file_sha256(self, path: Path) -> str:
         bypass = _BYPASS_ARTIFACTS.get()
         resolved = str(path.resolve())
-        sig = None if bypass else _file_sig(path)
-        if sig is not None:
+        sig = _file_sig(path)
+        if not bypass and sig is not None:
             key = (resolved, sig)
             with self._lock:
                 hit = self._file_sha256.get(key)
@@ -214,8 +194,13 @@ class SessionCache:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 hasher.update(chunk)
         digest = hasher.hexdigest()
-        if sig is not None:
-            with self._lock:
+        with self._lock:
+            if bypass:
+                # Evict stale digests for this path so later cached reads cannot see pre-tamper hashes.
+                stale = [k for k in self._file_sha256 if k[0] == resolved]
+                for k in stale:
+                    del self._file_sha256[k]
+            if sig is not None:
                 self._file_sha256[(resolved, sig)] = digest
         return digest
 
@@ -265,44 +250,57 @@ class SessionCache:
             return value
 
     def image_source(self, path: Path, reader: Callable[[Path], T]) -> T:
+        bypass = _BYPASS_ARTIFACTS.get()
         resolved = str(path.resolve())
         sig: Any = _dir_sig(path) if path.is_dir() else _file_sig(path)
-        if sig is not None:
+        if not bypass and sig is not None:
             key = (resolved, sig)
             with self._lock:
                 hit = self._image_sources.get(key)
             if hit is not None:
                 return hit  # type: ignore[no-any-return]
         result = reader(path)
-        if sig is not None:
-            with self._lock:
+        with self._lock:
+            if bypass:
+                stale = [k for k in self._image_sources if k[0] == resolved]
+                for k in stale:
+                    del self._image_sources[k]
+            if sig is not None:
                 self._image_sources[(resolved, sig)] = result
         return result
 
     def page_count(self, path: Path, adapter_name: str | None, counter: Callable[[], int]) -> int:
+        bypass = _BYPASS_ARTIFACTS.get()
         resolved = str(path.resolve())
         sig = _file_sig(path)
-        if sig is not None:
+        if not bypass and sig is not None:
             key = (resolved, sig, adapter_name)
             with self._lock:
                 hit = self._page_counts.get(key)
             if hit is not None:
                 return hit
         count = counter()
-        if sig is not None:
-            with self._lock:
+        with self._lock:
+            if bypass:
+                stale = [k for k in self._page_counts if k[0] == resolved]
+                for k in stale:
+                    del self._page_counts[k]
+            if sig is not None:
                 self._page_counts[(resolved, sig, adapter_name)] = count
         return count
 
     def package_code_sha256(self, package_dir: Path, computer: Callable[[], str]) -> str:
+        bypass = _BYPASS_ARTIFACTS.get()
         sig = _dir_sig(package_dir)
-        if sig is not None:
+        if not bypass and sig is not None:
             with self._lock:
                 if self._package_sha256 is not None and self._package_sha256[0] == sig:
                     return self._package_sha256[1]
         digest = computer()
-        if sig is not None:
-            with self._lock:
+        with self._lock:
+            if bypass:
+                self._package_sha256 = None
+            if sig is not None:
                 self._package_sha256 = (sig, digest)
         return digest
 
@@ -336,12 +334,14 @@ class SessionCache:
     def get_verified_stage(
         self, stage_id: str, child: Path, config_sha256: str
     ) -> list[dict[str, Any]] | None:
+        key = (stage_id, str(child))
         if _BYPASS_ARTIFACTS.get():
+            with self._lock:
+                self._verified_stages.pop(key, None)
             return None
         sig = _stage_disk_sig(child)
         if sig is None:
             return None
-        key = (stage_id, str(child))
         with self._lock:
             entry = self._verified_stages.get(key)
         if entry is None or entry[0] != sig or entry[1] != config_sha256:
