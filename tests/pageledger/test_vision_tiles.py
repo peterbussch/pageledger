@@ -632,9 +632,17 @@ def test_parallel_tile_extraction_stops_submitting_on_page_stopping_failure(
     plan = _six_tile_plan()
     adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
     barrier = threading.Barrier(2, timeout=5)
+    t1_observed = threading.Event()
     rendered: list[int] = []
     sent: list[int] = []
     lock = threading.Lock()
+    orig_wait = vision.wait
+
+    def tracked_wait(fs, *args, **kwargs):
+        done, not_done = orig_wait(fs, *args, **kwargs)
+        if any(f.result().stop_error is not None for f in done):
+            t1_observed.set()
+        return done, not_done
 
     def on_tile(idx: int, _tile: dict) -> None:
         with lock:
@@ -648,8 +656,11 @@ def test_parallel_tile_extraction_stops_submitting_on_page_stopping_failure(
             barrier.wait()
         if idx == 1:
             raise AdapterFailure(code, http_status=status)
+        if idx == 0:
+            assert t1_observed.wait(timeout=5)
         return reply(f"text {idx}")
 
+    monkeypatch.setattr(vision, "wait", tracked_wait)
     monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan, on_tile=on_tile))
     monkeypatch.setattr(adapter, "_post", post)
     with pytest.raises(AdapterFailure) as caught:
@@ -711,25 +722,32 @@ def test_parallel_tile_extraction_render_error_stops_new_tiles_and_keeps_in_flig
     plan = _six_tile_plan()
     adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
     t01_in_post = threading.Event()
-    t02_failed = threading.Event()
+    t02_observed = threading.Event()
     rendered: list[int] = []
     lock = threading.Lock()
+    orig_wait = vision.wait
+
+    def tracked_wait(fs, *args, **kwargs):
+        done, not_done = orig_wait(fs, *args, **kwargs)
+        if any(f.result().render_error is not None for f in done):
+            t02_observed.set()
+        return done, not_done
 
     def on_tile(idx: int, _tile: dict) -> None:
         with lock:
             rendered.append(idx)
         if idx == 1:
             assert t01_in_post.wait(timeout=5)
-            t02_failed.set()
             raise AdapterFailure("IMAGE_RENDER_ERROR")
 
     def post(body: bytes) -> dict:
         idx = _tile_index_from_body(body)
         if idx == 0:
             t01_in_post.set()
-            assert t02_failed.wait(timeout=5)
+            assert t02_observed.wait(timeout=5)
         return reply(f"text {idx}")
 
+    monkeypatch.setattr(vision, "wait", tracked_wait)
     monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan, on_tile=on_tile))
     monkeypatch.setattr(adapter, "_post", post)
     with pytest.raises(AdapterFailure) as caught:
@@ -857,3 +875,94 @@ def test_parallel_tile_429_shares_backoff_window_across_workers(monkeypatch):
     assert elapsed >= 0.08, (
         f"Expected sibling worker to wait out 429 window, elapsed={elapsed:.3f}s"
     )
+
+
+def test_parallel_tile_429_does_not_resend_early_when_sibling_sets_longer_window(monkeypatch):
+    import email.message
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+    )
+    # Sibling already established a 0.16s shared backoff window.
+    long_start = time.monotonic()
+    adapter._record_rate_limit_backoff(0.16)
+    attempts: list[float] = []
+
+    class _FakeResponse:
+        def __init__(self, payload: dict) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+            self._pos = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read1(self, size: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            chunk = self._data[self._pos : None if size < 0 else self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+        read = read1
+
+    class _FakeOpener:
+        def open(self, request, timeout=None):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                # Simulate another sibling pushing the shared window out while w1 was in flight,
+                # while w1 itself receives a much shorter Retry-After.
+                adapter._record_rate_limit_backoff(0.16)
+                hdrs = email.message.Message()
+                hdrs["Retry-After"] = "0.02"
+                raise urllib.error.HTTPError(
+                    request.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"")
+                )
+            return _FakeResponse(reply("ok"))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    body = json.dumps({"messages": [{"role": "user", "content": "w1"}]}).encode("utf-8")
+    res = adapter._post(body)
+    assert res["choices"][0]["message"]["content"] == "ok"
+    assert len(attempts) == 2
+    assert attempts[0] - long_start >= 0.12
+    retry_gap = attempts[1] - attempts[0]
+    assert retry_gap >= 0.12, (
+        f"Worker resent early after short Retry-After instead of honoring longer shared window: {retry_gap:.3f}s"
+    )
+
+
+def test_parallel_tile_429_wait_rechecks_extended_shared_window(monkeypatch):
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+    )
+    now = 100.0
+    slept: list[float] = []
+    adapter._rate_limit_until = 101.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+        # While this worker slept for the first window, a sibling pushed backoff further out.
+        if len(slept) == 1:
+            adapter._rate_limit_until = 103.0
+
+    monkeypatch.setattr(vision.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(vision.time, "sleep", fake_sleep)
+    until = adapter._wait_for_rate_limit(deadline=200.0, slept_until=0.0)
+    assert slept == [1.0, 2.0]
+    assert until == 103.0

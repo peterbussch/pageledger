@@ -741,18 +741,19 @@ class VisionAdapter:
     def _wait_for_rate_limit(self, deadline: float, slept_until: float) -> float:
         if self.tile_concurrency <= 1:
             return slept_until
-        with self._rate_limit_lock:
-            until = self._rate_limit_until
-        if until <= slept_until:
-            return slept_until
-        now = time.monotonic()
-        remaining = until - now
-        if remaining <= 0:
-            return until
-        if now + remaining >= deadline:
-            raise AdapterFailure("MODEL_TIMEOUT")
-        time.sleep(remaining)
-        return until
+        while True:
+            with self._rate_limit_lock:
+                until = self._rate_limit_until
+            if until <= slept_until:
+                return slept_until
+            now = time.monotonic()
+            remaining = until - now
+            if remaining <= 0:
+                return until
+            if now + remaining >= deadline:
+                raise AdapterFailure("MODEL_TIMEOUT")
+            time.sleep(remaining)
+            slept_until = until
 
     def _record_rate_limit_backoff(self, delay: float) -> float:
         target = time.monotonic() + max(0.0, delay)
@@ -805,8 +806,9 @@ class VisionAdapter:
                     delay = max(0.0, delay)
                 if status == 429 and attempt < 2 and delay < min(60, deadline - time.monotonic()):
                     if self.tile_concurrency > 1:
-                        slept_until = max(slept_until, self._record_rate_limit_backoff(delay))
-                    time.sleep(delay)
+                        self._record_rate_limit_backoff(delay)
+                    else:
+                        time.sleep(delay)
                     continue
                 if status in {401, 403}:
                     code = "MODEL_AUTH"
