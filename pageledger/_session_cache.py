@@ -200,8 +200,9 @@ class SessionCache:
             return reader
 
     def file_sha256(self, path: Path) -> str:
+        bypass = _BYPASS_ARTIFACTS.get()
         resolved = str(path.resolve())
-        sig = _file_sig(path)
+        sig = None if bypass else _file_sig(path)
         if sig is not None:
             key = (resolved, sig)
             with self._lock:
@@ -335,6 +336,8 @@ class SessionCache:
     def get_verified_stage(
         self, stage_id: str, child: Path, config_sha256: str
     ) -> list[dict[str, Any]] | None:
+        if _BYPASS_ARTIFACTS.get():
+            return None
         sig = _stage_disk_sig(child)
         if sig is None:
             return None
@@ -348,6 +351,8 @@ class SessionCache:
     def put_verified_stage(
         self, stage_id: str, child: Path, config_sha256: str, attempts: list[dict[str, Any]]
     ) -> None:
+        if _BYPASS_ARTIFACTS.get():
+            return
         sig = _stage_disk_sig(child)
         if sig is None:
             return
@@ -358,10 +363,15 @@ class SessionCache:
 
 
 _CURRENT: ContextVar[SessionCache | None] = ContextVar("pageledger_session_cache", default=None)
+_BYPASS_ARTIFACTS: ContextVar[bool] = ContextVar("pageledger_bypass_artifact_cache", default=False)
 
 
 def current_session_cache() -> SessionCache | None:
     return _CURRENT.get()
+
+
+def artifact_cache_bypassed() -> bool:
+    return _BYPASS_ARTIFACTS.get()
 
 
 @contextmanager
@@ -388,3 +398,13 @@ def without_session_cache() -> Iterator[None]:
         yield
     finally:
         _CURRENT.reset(token)
+
+
+@contextmanager
+def without_artifact_cache() -> Iterator[None]:
+    """Bypass stage and file-digest caches while preserving in-memory spread source bytes."""
+    token = _BYPASS_ARTIFACTS.set(True)
+    try:
+        yield
+    finally:
+        _BYPASS_ARTIFACTS.reset(token)

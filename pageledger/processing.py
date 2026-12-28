@@ -24,7 +24,13 @@ from uuid import uuid4
 import yaml
 
 from . import adjudication, corrections, processing_policy, runner
-from ._session_cache import current_session_cache, session_cache, without_session_cache
+from ._session_cache import (
+    artifact_cache_bypassed,
+    current_session_cache,
+    session_cache,
+    without_artifact_cache,
+    without_session_cache,
+)
 from .adapters import (
     PageLedgerDiagnostic,
     check_recorded_names,
@@ -1550,7 +1556,7 @@ def _refresh(
 ) -> None:
     """Rebuild the job index from validated durable child evidence before scheduling."""
     if not use_cache:
-        with without_session_cache():
+        with without_artifact_cache():
             _refresh(
                 job,
                 root,
@@ -1565,6 +1571,7 @@ def _refresh(
         and materialize
         and check_source
         and current_session_cache() is not None
+        and not artifact_cache_bypassed()
     ):
         _incremental_stages.set(None)
         _refresh_incremental(job, root, inc_stages)

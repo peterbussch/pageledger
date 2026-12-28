@@ -598,3 +598,36 @@ def test_resting_exit_preserves_halted_status_when_uncached_refresh_halts(
     monkeypatch.setattr(processing, "_refresh", _fake_refresh)
     assert processing._verify_before_resting_exit(job, tmp_path) is False
     assert job["status"] == "halted"
+
+
+def test_without_artifact_cache_bypasses_digests_and_stages_but_preserves_source_bytes(
+    tmp_path: Path,
+) -> None:
+    from pageledger._session_cache import without_artifact_cache
+
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"%PDF-1.4\nbody\n%%EOF\n")
+    child = tmp_path / "attempts" / "stage-1"
+    (child / ".checkpoint" / "pages").mkdir(parents=True)
+    (child / "raw").mkdir()
+    (child / "normalized").mkdir()
+    manifest = child / "manifest.json"
+    manifest.write_text('{"v": 1}', encoding="utf-8")
+    (child / "checkpoint.json").write_text("{}", encoding="utf-8")
+
+    with session_cache() as cache:
+        data1, sha1 = cache.source_bytes(source, None)
+        attempts = [{"attempt_id": "stage-1:doc_0001_page_0001", "page_id": "doc_0001_page_0001"}]
+        cache.put_verified_stage("stage-1", child, "cfg-sha", attempts)
+        m_sha1 = cache.file_sha256(manifest)
+        # Same-size, same-mtime tamper on manifest to prove file_sha256 re-reads real bytes.
+        st = manifest.stat()
+        manifest.write_text('{"v": 2}', encoding="utf-8")
+        os.utime(manifest, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        with without_artifact_cache():
+            assert cache.get_verified_stage("stage-1", child, "cfg-sha") is None
+            assert cache.file_sha256(manifest) != m_sha1
+            # source_bytes still serves the already-loaded in-memory copy without re-reading disk.
+            data2, sha2 = cache.source_bytes(source, sha1)
+            assert data2 == data1 and sha2 == sha1
