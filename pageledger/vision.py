@@ -415,18 +415,20 @@ class VisionAdapter:
                     render_error=failure,
                     failed_seq=self._next_failure_seq(),
                 )
+            body = self._request_body(prompt, jpeg)
+            image_meta = _image_record(
+                f"evidence/{artifact.name}",
+                jpeg,
+                crop,
+                arguments,
+                renderer_version=renderer_version,
+            )
             atomic_bytes(artifact, jpeg)
             record = {
                 "tile_id": tile["tile_id"],
                 "outcome": "failed",
                 "failure_code": None,
-                **_image_record(
-                    f"evidence/{artifact.name}",
-                    jpeg,
-                    crop,
-                    arguments,
-                    renderer_version=renderer_version,
-                ),
+                **image_meta,
                 "model": None,
                 "provider": None,
                 "text_offset": None,
@@ -434,7 +436,7 @@ class VisionAdapter:
                 "text_sha256": None,
             }
             try:
-                response = self._post(self._request_body(prompt, jpeg))
+                response = self._post(body)
             except AdapterFailure as failure:
                 record["failure_code"] = failure.code
                 is_stopping = failure.code in _STOPS_A_PAGE
@@ -462,6 +464,8 @@ class VisionAdapter:
                 return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage)
             return _TileOutcome(index=index, dpi=dpi, record=record, usage=usage, content=content)
         except Exception as exc:
+            if record is not None and record["failure_code"] is None:
+                record["failure_code"] = "IMAGE_EVIDENCE_INVALID"
             return _TileOutcome(
                 index=index,
                 dpi=dpi,
@@ -628,7 +632,9 @@ class VisionAdapter:
                 ),
             )
             if first.unexpected_error is not None:
-                if not evidence["tiles"]:
+                if not any(
+                    item.record is not None and item.unexpected_error is None for item in outcomes
+                ):
                     raise first.unexpected_error
                 raise AdapterFailure(
                     "IMAGE_EVIDENCE_INVALID", partial_result=result()
@@ -806,7 +812,7 @@ class VisionAdapter:
             remaining = until - now
             if remaining <= 0:
                 return until
-            if now + remaining >= deadline:
+            if remaining >= 60 or until >= deadline:
                 raise AdapterFailure("MODEL_RATE_LIMIT", http_status=429)
             time.sleep(remaining)
             slept_until = until
@@ -861,7 +867,7 @@ class VisionAdapter:
                         delay = float(2**attempt)
                     delay = max(0.0, delay)
                 if status == 429 and self.tile_concurrency > 1:
-                    self._record_rate_limit_backoff(min(delay, self.timeout_seconds))
+                    self._record_rate_limit_backoff(min(delay, self.timeout_seconds + 60.0))
                 if status == 429 and attempt < 2 and delay < min(60, deadline - time.monotonic()):
                     if self.tile_concurrency <= 1:
                         time.sleep(delay)

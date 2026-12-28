@@ -1024,22 +1024,86 @@ def test_parallel_tile_unexpected_worker_exception_preserves_paid_partial_result
     validate_tile_text(partial.input_evidence, partial.content)
 
 
+def test_parallel_tile_unexpected_post_exception_preserves_paid_partial_result(tiled, monkeypatch):
+    import threading
+
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+    t01_in_post = threading.Event()
+    t02_failed = threading.Event()
+    orig_wait = vision.wait
+
+    def tracked_wait(fs, *args, **kwargs):
+        done, not_done = orig_wait(fs, *args, **kwargs)
+        if any(f.result().unexpected_error is not None for f in done):
+            t02_failed.set()
+        return done, not_done
+
+    def post(body: bytes) -> dict:
+        idx = _tile_index_from_body(body)
+        if idx == 0:
+            t01_in_post.set()
+            assert t02_failed.wait(timeout=5)
+            return reply("paid 0")
+        assert t01_in_post.wait(timeout=5)
+        raise RuntimeError("unexpected decoder boom")
+
+    monkeypatch.setattr(vision, "wait", tracked_wait)
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(adapter, "_post", post)
+
+    with pytest.raises(AdapterFailure) as caught:
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+    assert caught.value.code == "IMAGE_EVIDENCE_INVALID"
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    partial = caught.value.partial_result
+    assert partial is not None
+    assert partial.content == "paid 0"
+    assert [
+        (t["tile_id"], t["outcome"], t["failure_code"]) for t in partial.input_evidence["tiles"]
+    ] == [
+        ("t01", "completed", None),
+        ("t02", "failed", "IMAGE_EVIDENCE_INVALID"),
+    ]
+    validate_input_evidence(partial.input_evidence, root=run, page_number=1)
+    validate_tile_text(partial.input_evidence, partial.content)
+
+
+def test_parallel_tile_unexpected_exception_without_paid_tiles_reraises_raw(tiled, monkeypatch):
+    _, _, run, source, _ = tiled
+    plan = _six_tile_plan()
+    adapter = _make_parallel_adapter(run, plan, tile_concurrency=2)
+
+    def post(_body: bytes) -> dict:
+        raise RuntimeError("boom before any paid tile")
+
+    monkeypatch.setattr(adapter, "_render_tile", _fake_render_fn(plan))
+    monkeypatch.setattr(adapter, "_post", post)
+
+    with pytest.raises(RuntimeError, match="boom before any paid tile"):
+        adapter.extract(
+            source, page_id="p1", page_number=1, action="transcribe_text", prompt="Read."
+        )
+
+
 def test_parallel_tile_429_records_backoff_on_long_retry_after_and_final_attempt(monkeypatch):
     import email.message
     import io
     import urllib.error
     import urllib.request
 
-    # 1. Long non-retryable Retry-After: 120 still records shared backoff and gates sibling/next call
-    adapter = vision.VisionAdapter(
-        base_url="http://127.0.0.1:9/v1",
-        model="m",
-        tile_concurrency=2,
-        timeout_seconds=60.0,
-    )
+    # 1. Long non-retryable Retry-After: 120 with default timeout_seconds=300.0 still records
+    # shared backoff and fails fast on siblings under advancing clocks without sleeping.
     now = 1000.0
     monkeypatch.setattr(vision.time, "monotonic", lambda: now)
-    monkeypatch.setattr(vision.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        vision.time,
+        "sleep",
+        lambda sec: pytest.fail(f"unexpected sleep({sec}) on long Retry-After"),
+    )
     opens = {"n": 0}
 
     class _Long429Opener:
@@ -1052,14 +1116,21 @@ def test_parallel_tile_429_records_backoff_on_long_retry_after_and_final_attempt
             )
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _Long429Opener())
+    adapter = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+    )
+    assert adapter.timeout_seconds == 300.0
     body = json.dumps({"messages": [{"role": "user", "content": "w1"}]}).encode("utf-8")
     with pytest.raises(AdapterFailure) as first_err:
         adapter._post(body)
     assert first_err.value.code == "MODEL_RATE_LIMIT"
     assert first_err.value.http_status == 429
-    assert adapter._rate_limit_until == 1060.0  # capped at timeout_seconds=60.0
+    assert adapter._rate_limit_until == 1120.0
 
-    # Sibling / next page call sees the shared window (>= deadline) and fails fast without firing!
+    # Sibling / next page call starts slightly later and fails fast (remaining >= 60) without sleeping.
+    now += 0.05
     opens_before = opens["n"]
     with pytest.raises(AdapterFailure) as gated_err:
         adapter._post(body)
@@ -1068,12 +1139,6 @@ def test_parallel_tile_429_records_backoff_on_long_retry_after_and_final_attempt
     assert opens["n"] == opens_before
 
     # 2. Final-attempt (attempt == 2) 429 also records shared backoff
-    adapter2 = vision.VisionAdapter(
-        base_url="http://127.0.0.1:9/v1",
-        model="m",
-        tile_concurrency=2,
-        timeout_seconds=60.0,
-    )
     now2 = 2000.0
 
     def _adv_sleep(sec: float) -> None:
@@ -1094,6 +1159,12 @@ def test_parallel_tile_429_records_backoff_on_long_retry_after_and_final_attempt
             )
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _Three429Opener())
+    adapter2 = vision.VisionAdapter(
+        base_url="http://127.0.0.1:9/v1",
+        model="m",
+        tile_concurrency=2,
+        timeout_seconds=60.0,
+    )
     with pytest.raises(AdapterFailure) as final_err:
         adapter2._post(body)
     assert final_err.value.code == "MODEL_RATE_LIMIT"
